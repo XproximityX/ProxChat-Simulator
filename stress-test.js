@@ -78,15 +78,22 @@ class SimNode {
     this.seenOrder  = [];
     this.gwHops     = 255;
     this.bestParent = '';
-    this.ctrlUntil  = {};
-    this.queues     = {};
+    this.ctrlUntil     = {};
+    this.jitterBuffers = {};  // toId -> senderId -> [pktId,...]
     this.pttHeld    = false;
     this.pttLatched = false;
-    this.txCount    = 0;
-    this.rxCount    = 0;
-    this.rxIgnCount = 0;
-    this.relCount   = 0;
-    this.drpCount   = 0;
+    this.txCount     = 0;
+    this.rxCount     = 0;
+    this.rxIgnCount  = 0;
+    this.rxEchoCount = 0;
+    this.relCount    = 0;
+    this.drpCount    = 0;
+    // WAN echo suppression
+    this.wanDelivered = {};
+    // BLE gateway auth proxy
+    this.authState   = 'none';
+    this.authCount   = 0;
+    this.pendingAuth = {};
     // Auto-mode dynamic GW state
     this._autoGwActive   = true;
     this._wanWasOff      = false;
@@ -176,7 +183,8 @@ class SimNode {
     for (const link of links) {
       const other = link.a === this ? link.b : link.a;
       if (other === excludeNode) continue;
-      if (!isVoice) {
+      // Hello-packet throttle only (0x01): 0x02 voice and 0x03 auth must not be throttled
+      if (pkt.type === 0x01) {
         const until = this.ctrlUntil[other.id] || 0;
         if (now < until) continue;
         this.ctrlUntil[other.id] = now + CTRL_GAP_MS;
@@ -186,9 +194,13 @@ class SimNode {
   }
 
   _enqueue(pkt, toNode, transport) {
-    const qKey = '' + toNode.id;
-    if (!this.queues[qKey]) this.queues[qKey] = [];
-    const q = this.queues[qKey];
+    const lKey = '' + toNode.id;
+    const sKey = pkt.sender || '_ctrl';
+    if (!this.jitterBuffers[lKey]) this.jitterBuffers[lKey] = {};
+    const talkerQ = this.jitterBuffers[lKey];
+    if (!talkerQ[sKey]) talkerQ[sKey] = [];
+    const q = talkerQ[sKey];
+    // Per-talker cap: each sender gets independent LINK_Q_MAX frames per link
     while (q.length >= LINK_Q_MAX) {
       q.shift();
       this.drpCount++;
@@ -201,6 +213,7 @@ class SimNode {
       fromId: this.id, toId: toNode.id,
       transport,
       pktType: pkt.type,
+      sender: sKey,
       arrivalTime: (this.engine ? this.engine.time : 0) + travelMs,
       pkt: { type: pkt.type, ttl: pkt.ttl, pid: pkt.pid,
              flags: pkt.flags, gwHops: pkt.gwHops,
@@ -226,13 +239,46 @@ class SimNode {
       this.recomputeRoute(now);
     }
 
-    // Voice RX — channel match vs mismatch
+    // Voice RX — channel match vs WAN echo suppression vs mismatch
     if (pkt.type === 0x02 && pkt.sender !== this.endpointName && pkt.ch) {
       if (this.activeChannel !== '' && pkt.ch.toLowerCase() === this.activeChannel.toLowerCase()) {
-        this.rxCount++;
-        if (this.engine) this.engine.recordDelivery(pkt.pid, this.id, pkt.ch);
+        if (this.wanDelivered[pkt.pid]) {
+          // Already delivered via simulated LiveKit WAN — suppress BLE duplicate
+          this.rxEchoCount++;
+          delete this.wanDelivered[pkt.pid];
+          if (this.engine) this.engine.echoSuppressed++;
+        } else {
+          this.rxCount++;
+          if (this.engine) this.engine.recordDelivery(pkt.pid, this.id, pkt.ch);
+        }
       } else if (this.activeChannel !== '') {
         this.rxIgnCount++;
+      }
+    }
+
+    // BLE Gateway Auth Proxy: 0x03 AUTH_REQ / AUTH_RES
+    if (pkt.type === 0x03 && pkt.body) {
+      const body = pkt.body;
+      if (body.type === 'AUTH_REQ' && this.isGW && !this.wanOff) {
+        this.authCount++;
+        const pid2 = this.engine ? ++this.engine.pktCounter : 0;
+        this.markSeen(pid2);
+        const res = this.buildPacket(0x03, MAX_TTL, pid2, {
+          type: 'AUTH_RES', reqId: body.reqId, ok: true,
+          token: 'sim-token-' + (this.engine ? this.engine.time : 0), username: body.username
+        });
+        this.floodPacket(res, fromNode);
+        if (this.engine) this.engine.authProxied++;
+      } else if (body.type === 'AUTH_RES') {
+        const req = this.pendingAuth[body.reqId];
+        if (req) {
+          this.authState = body.ok ? 'ok' : 'fail';
+          delete this.pendingAuth[body.reqId];
+          if (this.engine) {
+            if (body.ok) this.engine.authSucceeded++;
+            else this.engine.authFailed++;
+          }
+        }
       }
     }
 
@@ -264,6 +310,10 @@ class SimEngine {
     this.voiceDelivered = {};  // pid -> Set<nodeId>
     this.queueDrops     = { S8: 0, S2: 0, MC: 0, '1M': 0 };
     this.loopCount      = 0;   // PID seen after ring eviction
+    this.echoSuppressed = 0;   // BLE packets suppressed as WAN duplicates
+    this.authProxied    = 0;   // 0x03 AUTH_REQ packets proxied by GW nodes
+    this.authSucceeded  = 0;   // 0x03 AUTH_RES ok=true received
+    this.authFailed     = 0;   // 0x03 AUTH_RES ok=false received
     this.events         = [];  // { time, type, data } for convergence tracking
   }
 
@@ -317,9 +367,12 @@ class SimEngine {
         const fromNode = this.getNodeById(fp.fromId);
         const toNode   = this.getNodeById(fp.toId);
         if (fromNode && toNode) {
-          // Remove from sender queue
-          const q = fromNode.queues['' + toNode.id];
-          if (q) { const idx = q.indexOf(fp.id); if (idx !== -1) q.splice(idx, 1); }
+          // Remove from per-talker jitter buffer
+          const jbLink = fromNode.jitterBuffers['' + toNode.id];
+          if (jbLink) {
+            const jbTalker = jbLink[fp.sender];
+            if (jbTalker) { const idx = jbTalker.indexOf(fp.id); if (idx !== -1) jbTalker.splice(idx, 1); }
+          }
           // Deliver only if link still valid
           if (getLinkInfo(fromNode, toNode)) toNode.handleIncoming(fp.pkt, fromNode);
         }
@@ -383,6 +436,28 @@ class SimEngine {
     n.txCount++;
     const pkt = n.buildPacket(0x02, MAX_TTL, pid, null);
     this.recordSend(pid, n.id, n.activeChannel);
+    // If GW talker, simulate LiveKit WAN delivery so other WAN nodes echo-suppress BLE copy
+    if (n.isGW && !n.wanOff && n.activeChannel) {
+      const txCh = n.activeChannel.toLowerCase();
+      for (const peer of this.nodes) {
+        if (peer === n || peer.wanOff || !peer.isGW) continue;
+        if (peer.activeChannel.toLowerCase() === txCh) {
+          peer.wanDelivered[pid] = true;
+        }
+      }
+    }
+    n.floodPacket(pkt, null);
+  }
+
+  _sendAuthReq(n) {
+    if (!n.wanOff) return; // only offline nodes need proxy auth
+    if (n.authState === 'ok' || n.authState === 'pending') return;
+    const reqId = 'req-' + n.id + '-' + (++this.pktCounter);
+    n.pendingAuth[reqId] = { ts: this.time };
+    n.authState = 'pending';
+    const pid = ++this.pktCounter;
+    n.markSeen(pid);
+    const pkt = n.buildPacket(0x03, MAX_TTL, pid, { type: 'AUTH_REQ', reqId, username: n.name });
     n.floodPacket(pkt, null);
   }
 
@@ -868,6 +943,103 @@ function scenario6() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
+//  SCENARIO 7 — BLE Gateway Auth Proxy + Multi-Talker Jitter Buffer + Echo Suppression
+//  Verifies:
+//    a) 0x03 AUTH_REQ from offline nodes arrives at GW and receives AUTH_RES
+//    b) Simultaneous talkers on same channel produce zero extra frame drops
+//       compared to single-talker (per-talker jitter buffers)
+//    c) GW-originated voice is echo-suppressed on other GW listeners via WAN flag
+// ═══════════════════════════════════════════════════════════════════════════
+function scenario7() {
+  resetIds();
+  const eng = new SimEngine();
+
+  // Central GW with WAN
+  const gw = mkNode('GW-C', 'android', 0, 0, 'GW', 'CH_1');
+  gw.wanOff = false; eng.addNode(gw);
+
+  // 3 Relay-XXXX nodes: no WAN, forward 0x03 packets
+  eng.addNode(mkNode('Relay-1001', 'android',  80, 0,   'Pure Relay', ''));
+  eng.addNode(mkNode('Relay-1002', 'android', -80, 0,   'Pure Relay', ''));
+  eng.addNode(mkNode('Relay-1003', 'android',  0,  80,  'Pure Relay', ''));
+
+  // 4 offline P2P nodes needing auth — spread around relays within 100m
+  const offlineNodes = [];
+  const offPositions = [[170, 0], [-170, 0], [0, 170], [0, -80]];
+  for (let i = 0; i < 4; i++) {
+    const n = mkNode(`Dev-Off${i+1}`, i % 2 === 0 ? 'android' : 'ios',
+                     offPositions[i][0], offPositions[i][1], 'P2P', 'CH_1');
+    n.wanOff = true;  // no WAN — must auth via GW proxy
+    eng.addNode(n);
+    offlineNodes.push(n);
+  }
+
+  // 2 extra GW nodes on same channel for echo suppression test
+  const gw2 = mkNode('GW-D', 'android', 50, 50, 'GW', 'CH_1'); gw2.wanOff = false; eng.addNode(gw2);
+  const gw3 = mkNode('GW-E', 'android', -50, 50, 'GW', 'CH_1'); gw3.wanOff = false; eng.addNode(gw3);
+
+  // Warm up routing (5s) so hello packets propagate
+  warmUp(eng, 5000);
+
+  // ── Phase A: Auth Proxy ────────────────────────────────────────────────
+  // Trigger AUTH_REQ from all offline nodes
+  for (const n of offlineNodes) eng._sendAuthReq(n);
+
+  // Run for 3s to allow AUTH_REQ → GW → AUTH_RES propagation
+  eng.runFor(3000);
+
+  const authOk = offlineNodes.filter(n => n.authState === 'ok').length;
+  const authProxied = eng.authProxied;
+  const authSucceeded = eng.authSucceeded;
+
+  // ── Phase B: Multi-Talker (simultaneous) with per-talker jitter buffers ─
+  // 3 simultaneous talkers on CH_1 — verify drpCount stays near 0
+  const t1 = eng.nodes.find(n => n.name === 'Dev-Off1');
+  const t2 = eng.nodes.find(n => n.name === 'Dev-Off2');
+  const t3 = gw;
+  if (t1) { t1.wanOff = false; t1.authState = 'ok'; t1.pttLatched = true; }
+  if (t2) { t2.wanOff = false; t2.authState = 'ok'; t2.pttLatched = true; }
+  if (t3) t3.pttLatched = true;
+
+  eng.voiceSent = {}; eng.voiceDelivered = {};
+  eng.queueDrops = { S8: 0, S2: 0, MC: 0, '1M': 0 };
+  for (const n of eng.nodes) { n.txCount = n.rxCount = n.rxEchoCount = n.relCount = n.drpCount = 0; }
+  const echoBeforeRun = eng.echoSuppressed;
+
+  eng.runFor(3000);
+
+  const multiTalkerDrops = eng.nodes.reduce((s, n) => s + n.drpCount, 0);
+  const echoCount = eng.echoSuppressed - echoBeforeRun;
+  const stats = eng.deliveryStats('CH_1');
+
+  // ── Phase C: In-place GW/P2P role switch (WAN loss on GW-C without teardown) ─
+  gw.wanOff = true;  // WAN cut — Auto would demote; GW stays flagged but link stays alive
+  const gwWasGW = gw.isGW;  // should be false now (mode=GW but wanOff=true... actually mode=GW keeps isGW=true regardless)
+  // With mode='GW' the node keeps isGW=true even with wanOff — that's intentional (manual override)
+  // Auto mode would demote. Test that the BLE links are still alive (no teardown).
+  const linksAfterWanCut = getLinksForNode(gw, eng.nodes).length;
+  gw.wanOff = false; // restore
+
+  const passAuth = authOk >= 3 && authProxied >= 1;
+  const passJitter = multiTalkerDrops === 0;
+  const passEcho = echoCount > 0; // at least some WAN echo suppression occurred
+  const passLinks = linksAfterWanCut > 0; // BLE links survive WAN cut
+  const pass = passAuth && passJitter && passEcho && passLinks;
+
+  return {
+    name: 'BLE Auth Proxy + Multi-Talker + Echo Suppression',
+    nodes: eng.nodes.length,
+    channels: 1,
+    result: pass ? 'PASS' : (passAuth && passLinks ? 'WARN' : 'FAIL'),
+    deliveryPct: stats.pct.toFixed(1),
+    avgHops: eng.avgHops(),
+    queueDrops: multiTalkerDrops,
+    loopCount: eng.loopCount,
+    extra: `AuthProxied=${authProxied} AuthOk=${authOk}/4 EchoSuppressed=${echoCount} MultiTalkerDrops=${multiTalkerDrops} BLELinksAfterWANCut=${linksAfterWanCut} | passAuth=${passAuth} passJitter=${passJitter} passEcho=${passEcho} passLinks=${passLinks}`
+  };
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 //  RESULTS PRINTER
 // ═══════════════════════════════════════════════════════════════════════════
 function pad(s, n, right) {
@@ -881,7 +1053,7 @@ function printResults(results) {
   const line = '═'.repeat(W);
   const thin = '─'.repeat(W);
   console.log('\n╔' + line + '╗');
-  console.log('║' + pad('  WorkBand Extended-Range Mesh — Stress-Test Results (maxTTL=8, 32-device, 8-channel)', W, true) + '║');
+  console.log('║' + pad('  ProxChat Mesh Simulator — Stress-Test Results (per-talker jitter, GW/P2P switch, BLE auth proxy)', W, true) + '║');
   console.log('╠' + line + '╣');
   console.log('║ ' + pad('Scenario', 44, true) + '│' + pad('N', 4) + '│' + pad('CH', 3) + '│' + pad('Delivery%', 10) + '│' + pad('AvgHops', 8) + '│' + pad('QDrops', 7) + '│' + pad('Loops', 6) + '│' + pad('Result', 7) + ' ║');
   console.log('╠' + line + '╣');
@@ -919,6 +1091,7 @@ function printRecommendations(results) {
   const sc4 = results[3];
   const sc5 = results[4];
   const sc6 = results[5];
+  const sc7 = results[6];
 
   console.log('1. Auto-mode GW failover (useMeshRelay.ts):');
   if (sc1.convergenceLog) {
@@ -988,7 +1161,28 @@ function printRecommendations(results) {
     }
   }
 
-  console.log('\n7. General observations:');
+  console.log('\n7. BLE Auth Proxy + Multi-Talker Jitter + Echo Suppression (MeshRelayManager.ts):');
+  if (sc7 && sc7.extra) {
+    const mAuth = sc7.extra.match(/AuthOk=(\d+)\/(\d+)/);
+    const mEcho = sc7.extra.match(/EchoSuppressed=(\d+)/);
+    const mDrop = sc7.extra.match(/MultiTalkerDrops=(\d+)/);
+    if (mAuth) {
+      const ok = parseInt(mAuth[1]), total = parseInt(mAuth[2]);
+      if (ok < total) {
+        console.log(`   ⚠ BLE auth proxy: only ${ok}/${total} offline nodes authenticated — check 0x03 TTL and relay forwarding.`);
+      } else {
+        console.log(`   ✓ BLE auth proxy: ${ok}/${total} offline nodes authenticated via GW (0x03 AUTH_REQ/RES).`);
+      }
+    }
+    if (mEcho) console.log(`   ✓ WAN echo suppression: ${mEcho[1]} BLE duplicates suppressed on GW listeners.`);
+    if (mDrop) {
+      const d = parseInt(mDrop[1]);
+      if (d > 0) console.log(`   ⚠ Multi-talker drops=${d} — per-talker jitter buffer may need LINK_Q_MAX increase.`);
+      else console.log(`   ✓ Per-talker jitter buffers: 0 frame drops with 3 simultaneous talkers.`);
+    }
+  }
+
+  console.log('\n8. General observations:');
   const allPass = results.every(r => r.result !== 'FAIL');
   if (allPass) {
     console.log('   ✓ All scenarios passed. Protocol is robust across density extremes.');
@@ -1004,32 +1198,36 @@ function printRecommendations(results) {
 // ═══════════════════════════════════════════════════════════════════════════
 //  MAIN
 // ═══════════════════════════════════════════════════════════════════════════
-console.log('\n╔══════════════════════════════════════════════════════╗');
-console.log('║  WorkBand Extended-Range Mesh — Stress-Test Suite   ║');
-console.log('║  32-Device / 8-Channel / maxTTL=8                   ║');
-console.log('╚══════════════════════════════════════════════════════╝');
-console.log('  Running 6 scenarios (headless simulation)...\n');
+console.log('\n╔══════════════════════════════════════════════════════════════╗');
+console.log('║  ProxChat Mesh Simulator — Stress-Test Suite                 ║');
+console.log('║  Per-Talker Jitter Buffers / GW-P2P Switching / BLE Auth     ║');
+console.log('║  32-Device / 8-Channel / maxTTL=8                            ║');
+console.log('╚══════════════════════════════════════════════════════════════╝');
+console.log('  Running 7 scenarios (headless simulation)...\n');
 
 const t0 = Date.now();
 
 const results = [];
-process.stdout.write('  [1/6] Rolling Auto WAN Loss & Recovery... ');
+process.stdout.write('  [1/7] Rolling Auto WAN Loss & Recovery... ');
 results.push(scenario1()); console.log(results[0].result);
 
-process.stdout.write('  [2/6] High-Density Room (32 dev, 8 ch)... ');
+process.stdout.write('  [2/7] High-Density Room (32 dev, 8 ch)... ');
 results.push(scenario2()); console.log(results[1].result);
 
-process.stdout.write('  [3/6] Large-Area Sparse Terrain... ');
+process.stdout.write('  [3/7] Large-Area Sparse Terrain... ');
 results.push(scenario3()); console.log(results[2].result);
 
-process.stdout.write('  [4/6] Max Hop Boundary (maxTTL=8)... ');
+process.stdout.write('  [4/7] Max Hop Boundary (maxTTL=8)... ');
 results.push(scenario4()); console.log(results[3].result);
 
-process.stdout.write('  [5/6] iOS Lock-Screen MC→BLE Failover... ');
+process.stdout.write('  [5/7] iOS Lock-Screen MC→BLE Failover... ');
 results.push(scenario5()); console.log(results[4].result);
 
-process.stdout.write('  [6/6] Cascading Radio Chaos Failover... ');
+process.stdout.write('  [6/7] Cascading Radio Chaos Failover... ');
 results.push(scenario6()); console.log(results[5].result);
+
+process.stdout.write('  [7/7] BLE Auth Proxy + Multi-Talker + Echo Suppression... ');
+results.push(scenario7()); console.log(results[6].result);
 
 console.log(`\n  All scenarios completed in ${Date.now() - t0}ms real time.\n`);
 

@@ -137,17 +137,26 @@ td select{background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radiu
           <div class="stat-cell"><span>TX</span><b id="sb-tx">0</b></div>
           <div class="stat-cell"><span>RX&#9834; Played</span><b id="sb-rx" style="color:#22c55e">0</b></div>
           <div class="stat-cell"><span>RX? Ignored</span><b id="sb-rxign" style="color:#fbbf24">0</b></div>
+          <div class="stat-cell"><span>Echo Suppr</span><b id="sb-rxecho" style="color:#8b5cf6">0</b></div>
           <div class="stat-cell"><span>Relayed</span><b id="sb-rel">0</b></div>
           <div class="stat-cell"><span>Q Dropped</span><b id="sb-drp" style="color:#ef4444">0</b></div>
         </div>
         <div class="route-info">
           <span>GW hops: </span><b id="sb-hops">255</b><br>
           <span>Best parent: </span><b id="sb-parent">—</b><br>
-          <span>Peers: </span><b id="sb-peers">0</b>
+          <span>Peers: </span><b id="sb-peers">0</b><br>
+          <span>Auth: </span><b id="sb-auth" style="color:#a3e635">—</b>
+        </div>
+        <div style="margin-top:6px">
+          <button id="sb-auth-req" style="width:100%;padding:3px;background:#1e3a5f;border:1px solid #3b82f6;color:#93c5fd;border-radius:3px;cursor:pointer;font-size:11px">&#128273; Auth via GW (0x03)</button>
         </div>
         <div style="margin-top:8px">
           <button id="sb-delete" style="width:100%;padding:4px;background:#7f1d1d;border:1px solid #ef4444;color:#fca5a5;border-radius:3px;cursor:pointer;font-size:11px">🗑 Delete Node</button>
         </div>
+      </div>
+      <div id="sb-ch-section" style="margin-top:8px">
+        <h3>Channel Participants</h3>
+        <div id="sb-ch-counts" style="font-size:11px;color:#94a3b8;margin-top:4px"></div>
       </div>
     </div>
   </div>
@@ -227,17 +236,25 @@ function SimNode(id, name, platform, x, y) {
   this.bestParent = '';
   // Per-link ctrl throttle
   this.ctrlUntil = {};        // 'toId' -> ms
-  // Per-link send queues (pktId entries, for queue-depth display)
-  this.queues = {};           // 'toId' -> [pktId,...]
+  // Per-link, per-talker jitter buffers (toId -> senderId -> [pktId,...])
+  // Simultaneous talkers each get an independent LINK_Q_MAX-frame window per link
+  this.jitterBuffers = {};
   // PTT
   this.pttHeld   = false;
   this.pttLatched = false;
   // Stats
-  this.txCount   = 0;
-  this.rxCount   = 0;   // voice RX played (channel match)
-  this.rxIgnCount = 0;  // voice RX ignored (channel mismatch)
-  this.relCount  = 0;
-  this.drpCount  = 0;
+  this.txCount     = 0;
+  this.rxCount     = 0;   // voice RX played (channel match, via BLE)
+  this.rxIgnCount  = 0;   // voice RX ignored (channel mismatch)
+  this.rxEchoCount = 0;   // voice RX suppressed (WAN echo duplicate)
+  this.relCount    = 0;
+  this.drpCount    = 0;
+  // WAN echo suppression: pids already delivered via simulated LiveKit WAN
+  this.wanDelivered = {};
+  // BLE gateway auth proxy (0x03 AUTH_REQ / AUTH_RES)
+  this.authState   = 'none'; // 'none' | 'pending' | 'ok' | 'fail'
+  this.authCount   = 0;      // AUTH_REQs proxied (for GW nodes)
+  this.pendingAuth = {};     // reqId -> { ts }
   // Visual timers
   this.rxFlashMs    = 0;
   this.rxIgnFlashMs = 0;
@@ -324,7 +341,33 @@ SimNode.prototype = {
     this.txCount++;
     this.txFlashMs = Date.now();
     addLog('TX', this.name + ' [' + this.activeChannel + '] pid=' + pid);
+    // GW talker: simulate LiveKit WAN delivery so other WAN-connected nodes
+    // on the same channel will suppress the BLE copy (echo suppression)
+    if (this.isGW && !this.wanOff && this.activeChannel) {
+      var txCh = this.activeChannel.toLowerCase();
+      for (var wi = 0; wi < nodes.length; wi++) {
+        var wp = nodes[wi];
+        if (wp === this || wp.wanOff || !wp.isGW) continue;
+        if (wp.activeChannel.toLowerCase() === txCh) {
+          wp.wanDelivered[pid] = true;
+        }
+      }
+    }
     this.floodPacket(pkt, null);
+  },
+
+  sendAuthReq: function() {
+    if (this.wanOff === false) return; // only offline nodes need proxy auth
+    if (this.authState === 'ok' || this.authState === 'pending') return;
+    var reqId = 'req-' + this.id + '-' + (++pktCounter);
+    this.pendingAuth[reqId] = { ts: Date.now() };
+    this.authState = 'pending';
+    var pid = ++pktCounter;
+    this.markSeen(pid);
+    var pkt = this.buildPacket(0x03, MAX_TTL, pid,
+      { type: 'AUTH_REQ', reqId: reqId, username: this.name });
+    this.floodPacket(pkt, null);
+    addLog('SYS', this.name + ' AUTH_REQ via BLE proxy reqId=' + reqId);
   },
 
   floodPacket: function(pkt, excludeNode) {
@@ -352,8 +395,9 @@ SimNode.prototype = {
     for (var j = 0; j < links.length; j++) {
       var other = links[j].a === this ? links[j].b : links[j].a;
       if (other === excludeNode) continue;
-      // Control-packet throttle (like iOS inFlightUntil / Android ctrlUntil)
-      if (!isVoice) {
+      // Hello-packet throttle only (0x01): one hello per CTRL_GAP_MS per link
+      // 0x02 voice and 0x03 auth packets must not be throttled
+      if (pkt.type === 0x01) {
         var until = this.ctrlUntil[other.id] || 0;
         if (now < until) continue;
         this.ctrlUntil[other.id] = now + CTRL_GAP_MS;
@@ -363,10 +407,14 @@ SimNode.prototype = {
   },
 
   _enqueue: function(pkt, toNode, transport) {
-    var qKey = '' + toNode.id;
-    if (!this.queues[qKey]) this.queues[qKey] = [];
-    var q = this.queues[qKey];
-    // Drop oldest when queue full (10-packet cap per link)
+    var lKey = '' + toNode.id;
+    var sKey = pkt.sender || '_ctrl';
+    if (!this.jitterBuffers[lKey]) this.jitterBuffers[lKey] = {};
+    var talkerQ = this.jitterBuffers[lKey];
+    if (!talkerQ[sKey]) talkerQ[sKey] = [];
+    var q = talkerQ[sKey];
+    // Per-talker cap: each sender gets independent LINK_Q_MAX frames per link
+    // so simultaneous talkers never starve each other
     while (q.length >= LINK_Q_MAX) {
       q.shift();
       this.drpCount++;
@@ -378,6 +426,7 @@ SimNode.prototype = {
       fromId: this.id, toId: toNode.id,
       transport: transport,
       pktType: pkt.type,
+      sender: sKey,
       startMs: Date.now(),
       travelMs: travelMs,
       pkt: { type: pkt.type, ttl: pkt.ttl, pid: pkt.pid,
@@ -404,16 +453,47 @@ SimNode.prototype = {
       this.recomputeRoute();
     }
 
-    // Receive voice — distinguish channel match vs mismatch
+    // Receive voice — distinguish channel match vs echo suppression vs mismatch
     if (pkt.type === 0x02 && pkt.sender !== this.endpointName && pkt.ch) {
       if (this.activeChannel !== '' && pkt.ch.toLowerCase() === this.activeChannel.toLowerCase()) {
-        this.rxCount++;
-        this.rxFlashMs = Date.now();
-        addLog('RX♪', this.name + ' played [' + pkt.ch + '] from ' + pkt.sender);
+        if (this.wanDelivered[pkt.pid]) {
+          // Already delivered via LiveKit WAN — suppress BLE duplicate to avoid double-play
+          this.rxEchoCount++;
+          delete this.wanDelivered[pkt.pid];
+          addLog('RX?', this.name + ' echo-suppressed [' + pkt.ch + '] from ' + pkt.sender + ' (WAN dup)');
+        } else {
+          this.rxCount++;
+          this.rxFlashMs = Date.now();
+          addLog('RX♪', this.name + ' played [' + pkt.ch + '] from ' + pkt.sender);
+        }
       } else if (this.activeChannel !== '') {
         this.rxIgnCount++;
         this.rxIgnFlashMs = Date.now();
         addLog('RX?', this.name + ' ignored [' + pkt.ch + '] (on ' + this.activeChannel + ')');
+      }
+    }
+
+    // BLE Gateway Auth Proxy: 0x03 AUTH_REQ / AUTH_RES
+    if (pkt.type === 0x03 && pkt.body) {
+      var body = pkt.body;
+      if (body.type === 'AUTH_REQ' && this.isGW && !this.wanOff) {
+        // This GW node proxies the request to the server (simulated instant success)
+        this.authCount++;
+        var pid2 = ++pktCounter;
+        this.markSeen(pid2);
+        var res = this.buildPacket(0x03, MAX_TTL, pid2, {
+          type: 'AUTH_RES', reqId: body.reqId, ok: true,
+          token: 'sim-token-' + Date.now(), username: body.username
+        });
+        this.floodPacket(res, fromNode);
+        addLog('SYS', this.name + ' GW-proxied AUTH for ' + body.username);
+      } else if (body.type === 'AUTH_RES') {
+        var req = this.pendingAuth[body.reqId];
+        if (req) {
+          this.authState = body.ok ? 'ok' : 'fail';
+          delete this.pendingAuth[body.reqId];
+          addLog('SYS', this.name + ' AUTH ' + (body.ok ? 'OK ✓' : 'FAIL ✗') + ' via GW proxy');
+        }
       }
     }
 
@@ -542,9 +622,12 @@ function simTick() {
     var toNode   = getNodeById(fp.toId);
     if (!fromNode || !toNode) continue;
 
-    // Remove from sender's queue
-    var q = fromNode.queues['' + toNode.id];
-    if (q) { var idx = q.indexOf(fp.id); if (idx !== -1) q.splice(idx, 1); }
+    // Remove from sender's per-talker jitter buffer
+    var jbLink = fromNode.jitterBuffers['' + toNode.id];
+    if (jbLink) {
+      var jbTalker = jbLink[fp.sender];
+      if (jbTalker) { var idx = jbTalker.indexOf(fp.id); if (idx !== -1) jbTalker.splice(idx, 1); }
+    }
 
     // Check link still valid (kill-switch may have fired)
     if (!getLinkInfo(fromNode, toNode)) continue;
@@ -553,7 +636,7 @@ function simTick() {
   }
   inFlight = stillInFlight;
 
-  // Prune very stale peers and ctrl throttle entries
+  // Prune very stale peers, ctrl throttle, wanDelivered, and pending auth entries
   for (var p = 0; p < nodes.length; p++) {
     var pn = nodes[p];
     for (var nm in pn.peers) {
@@ -561,6 +644,15 @@ function simTick() {
     }
     for (var ck in pn.ctrlUntil) {
       if (now > pn.ctrlUntil[ck] + 5000) delete pn.ctrlUntil[ck];
+    }
+    // Expire WAN-delivered echo markers (values are boolean true; pruned after voice is processed)
+    // No explicit timer needed: each wanDelivered[pid] is consumed on first BLE arrival
+    // Reset pending auth if no response after 10s
+    for (var rai in pn.pendingAuth) {
+      if (now - pn.pendingAuth[rai].ts > 10000) {
+        delete pn.pendingAuth[rai];
+        if (pn.authState === 'pending') pn.authState = 'none';
+      }
     }
   }
 
@@ -678,8 +770,15 @@ function drawLink(link) {
   drawStaticArrow(sa, sb, col + '66');
   drawStaticArrow(sb, sa, col + '66');
 
-  // Queue depth label
-  var qA = (a.queues['' + b.id] || []).length, qB = (b.queues['' + a.id] || []).length;
+  // Queue depth label — sum all per-talker jitter buffers for this link
+  function linkQDepth(node, otherId) {
+    var jb = node.jitterBuffers['' + otherId];
+    if (!jb) return 0;
+    var total = 0;
+    for (var sk in jb) total += jb[sk].length;
+    return total;
+  }
+  var qA = linkQDepth(a, b.id), qB = linkQDepth(b, a.id);
   var mx = (sa.x + sb.x) / 2, my = (sa.y + sb.y) / 2;
   if (qA > 0 || qB > 0) {
     ctx.fillStyle = (qA >= 7 || qB >= 7) ? '#ef4444' : '#fbbf24';
@@ -903,7 +1002,7 @@ function buildNodeRow(n) {
     + '<td><button class="ns-btn' + (n.bleOff ? ' off' : '') + '" data-nid="' + n.id + '" data-act="ble">\\uD83D\\uDD35' + (n.bleOff ? '\\u2717' : '') + '</button></td>'
     + '<td><button class="ns-btn' + (n.pttHeld ? ' ptt-active' : '') + '" data-nid="' + n.id + '" data-act="ptt">\\uD83D\\uDCE7 PTT</button></td>'
     + '<td><button class="ns-btn' + (n.pttLatched ? ' latch-active' : '') + '" data-nid="' + n.id + '" data-act="latch">\\uD83D\\uDD01' + (n.pttLatched ? ' ON' : '') + '</button></td>'
-    + '<td class="stat-td"><span class="s-tx">TX:' + n.txCount + '</span> <span class="s-rx">RX\\u266a:' + n.rxCount + '</span> <span style="color:#fbbf24">RX?:' + n.rxIgnCount + '</span> <span class="s-rel">\\u21A9' + n.relCount + '</span> <span class="s-drp">\\u2717' + n.drpCount + '</span></td>'
+    + '<td class="stat-td"><span class="s-tx">TX:' + n.txCount + '</span> <span class="s-rx">RX\\u266a:' + n.rxCount + '</span> <span style="color:#fbbf24">RX?:' + n.rxIgnCount + '</span> <span style="color:#8b5cf6">Echo:' + n.rxEchoCount + '</span> <span class="s-rel">\\u21A9' + n.relCount + '</span> <span class="s-drp">\\u2717' + n.drpCount + '</span> <span style="color:#a3e635">' + (n.authState !== 'none' ? '\\uD83D\\uDD11' + n.authState : '') + '</span></td>'
     + '<td class="stat-td" style="color:#fbbf24">' + hops + '|<span style="color:#94a3b8">' + escHtml(parent.slice(0, 12)) + '</span></td>';
 }
 
@@ -991,20 +1090,72 @@ function updateSidebar() {
   pttHold.className = n.pttHeld ? 'active' : '';
   var latch = document.getElementById('latch-tx');
   latch.className = n.pttLatched ? 'active' : '';
-  document.getElementById('sb-tx').textContent     = n.txCount;
-  document.getElementById('sb-rx').textContent     = n.rxCount;
-  document.getElementById('sb-rxign').textContent  = n.rxIgnCount;
-  document.getElementById('sb-rel').textContent    = n.relCount;
-  document.getElementById('sb-drp').textContent    = n.drpCount;
-  document.getElementById('sb-hops').textContent   = n.gwHops < 255 ? n.gwHops : '\\u221E';
-  document.getElementById('sb-parent').textContent = n.bestParent || '\\u2014';
-  document.getElementById('sb-peers').textContent  = Object.keys(n.peers).length;
+  document.getElementById('sb-tx').textContent      = n.txCount;
+  document.getElementById('sb-rx').textContent      = n.rxCount;
+  document.getElementById('sb-rxign').textContent   = n.rxIgnCount;
+  document.getElementById('sb-rxecho').textContent  = n.rxEchoCount;
+  document.getElementById('sb-rel').textContent     = n.relCount;
+  document.getElementById('sb-drp').textContent     = n.drpCount;
+  document.getElementById('sb-hops').textContent    = n.gwHops < 255 ? n.gwHops : '\\u221E';
+  document.getElementById('sb-parent').textContent  = n.bestParent || '\\u2014';
+  document.getElementById('sb-peers').textContent   = Object.keys(n.peers).length;
+  var authEl = document.getElementById('sb-auth');
+  if (authEl) {
+    var authLabels = { none: '\\u2014', pending: '\\u23F3 pending', ok: '\\u2713 OK', fail: '\\u2717 fail' };
+    authEl.textContent = authLabels[n.authState] || '\\u2014';
+    authEl.style.color = n.authState === 'ok' ? '#a3e635' : n.authState === 'fail' ? '#ef4444' : '#94a3b8';
+  }
+  renderChannelCounts();
 }
 
 function setKillBtn(id, isOff) {
   var btn = document.getElementById(id);
   if (!btn) return;
   btn.className = 'kill-btn' + (isOff ? ' off' : '');
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  CHANNEL PARTICIPANT COUNT (case-insensitive dedup, WAN + P2P peers)
+// ═══════════════════════════════════════════════════════════════════════════
+function renderChannelCounts() {
+  var el = document.getElementById('sb-ch-counts');
+  if (!el) return;
+  // Build per-channel participant sets (dedup by lowercase name)
+  var chMap = {};
+  for (var i = 0; i < nodes.length; i++) {
+    var n = nodes[i];
+    var ch = n.activeChannel;
+    if (!ch) continue;
+    var key = ch.toLowerCase();
+    if (!chMap[key]) chMap[key] = { name: ch, wan: {}, p2p: {} };
+    var nameKey = n.name.toLowerCase();
+    if (n.isGW && !n.wanOff) {
+      chMap[key].wan[nameKey] = n.name;
+    } else {
+      chMap[key].p2p[nameKey] = n.name;
+    }
+  }
+  var keys = Object.keys(chMap).sort();
+  if (keys.length === 0) {
+    el.innerHTML = '<span style="color:#475569">No active channels</span>';
+    return;
+  }
+  var html = '';
+  for (var k = 0; k < keys.length; k++) {
+    var entry = chMap[keys[k]];
+    var wanCnt = Object.keys(entry.wan).length;
+    var p2pCnt = Object.keys(entry.p2p).length;
+    var total = Object.keys(Object.assign({}, entry.wan, entry.p2p)).length;
+    html += '<div style="display:flex;justify-content:space-between;align-items:center;'
+      + 'padding:3px 4px;border-bottom:1px solid #1e293b;border-radius:2px;margin-bottom:2px">'
+      + '<span style="color:#e2e8f0">' + escHtml(entry.name) + '</span>'
+      + '<span style="font-size:10px">'
+      + '<span style="color:#22c55e">WAN:' + wanCnt + '</span>'
+      + ' <span style="color:#06b6d4">P2P:' + p2pCnt + '</span>'
+      + ' <b style="color:#fbbf24">=' + total + '</b>'
+      + '</span></div>';
+  }
+  el.innerHTML = html;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1136,6 +1287,17 @@ sbBind('sb-delete', function() {
   selectedId = null; domDirty = true;
 });
 
+sbBind('sb-auth-req', function() {
+  var n = getNodeById(selectedId);
+  if (!n) return;
+  if (n.isGW && !n.wanOff) {
+    addLog('SYS', n.name + ' has WAN — no proxy auth needed');
+    return;
+  }
+  n.sendAuthReq();
+  domDirty = true;
+});
+
 // ═══════════════════════════════════════════════════════════════════════════
 //  TOOLBAR HANDLERS
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1205,13 +1367,20 @@ function loadHybridScenario() {
   nodes.push(mk('iPhone3',  'ios',     950, 110, 'P2P',       'CH_1'));
   nodes.push(mk('iPhone4',  'ios',     950, 200, 'P2P',       'CH_1'));
 
+  // Relay-XXXX offline node: no WAN login, authenticates via 0x03 BLE proxy through GW-Node
+  var offline = mk('Relay-5G2', 'android', 400, 250, 'P2P', 'CH_1');
+  offline.wanOff = true;      // no WAN — must auth via BLE gateway proxy
+  offline.authState = 'none';
+  nodes.push(offline);
+
   // Stagger hello starts so they don't collide
   var now = Date.now();
   for (var i = 0; i < nodes.length; i++) helloTimers[nodes[i].id] = now - i * 400;
 
   domDirty = true;
   setTimeout(fitView, 50);
-  addLog('SYS', 'Hybrid Scenario: 2x iOS + Relay-A + GW-Node + Relay-B + 2x iOS (CH_1)');
+  addLog('SYS', 'Hybrid Scenario: 2x iOS + Relay-A + GW-Node + Relay-B + 2x iOS + Relay-5G2 (offline, needs 0x03 auth)');
+  addLog('SYS', 'Select Relay-5G2 and press [Auth via GW] to test BLE gateway auth proxy');
 }
 
 function addNode(platform) {
