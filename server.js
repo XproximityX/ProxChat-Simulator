@@ -377,24 +377,30 @@ SimNode.prototype = {
     var isUpstream = isVoice && !this.isGW && this.bestParent !== '' && !(pkt.flags & 1);
     var links = getLinksForNode(this);
 
+    var parentNode = null;
     if (isUpstream) {
-      // Send upstream voice only toward bestParent
-      var parentNode = getNodeByEpName(this.bestParent);
-      if (!parentNode) return;
-      var pl = null;
-      for (var i = 0; i < links.length; i++) {
-        var o = links[i].a === this ? links[i].b : links[i].a;
-        if (o === parentNode) { pl = links[i]; break; }
+      // Send upstream toward bestParent for GW routing; fall through to also deliver locally
+      // to all direct neighbors so adjacent P2P peers (e.g. two adjacent iOS nodes) receive
+      // voice without waiting for the GW relay round-trip (fixes adjacent iOS-to-iOS delivery).
+      parentNode = getNodeByEpName(this.bestParent);
+      if (parentNode) {
+        var pl = null;
+        for (var i = 0; i < links.length; i++) {
+          var o = links[i].a === this ? links[i].b : links[i].a;
+          if (o === parentNode) { pl = links[i]; break; }
+        }
+        if (pl && parentNode !== excludeNode) {
+          this._enqueue(pkt, parentNode, pl.transport);
+        }
       }
-      if (!pl || parentNode === excludeNode) return;
-      this._enqueue(pkt, parentNode, pl.transport);
-      return;
     }
 
-    // Downstream / hello: flood all reachable neighbors
+    // Flood to all direct neighbors: downstream/hello mode floods all; upstream mode floods
+    // all non-parent links so adjacent P2P peers on a shared BLE/MC link receive directly.
     for (var j = 0; j < links.length; j++) {
       var other = links[j].a === this ? links[j].b : links[j].a;
       if (other === excludeNode) continue;
+      if (isUpstream && other === parentNode) continue;  // already sent to parent above
       // Hello-packet throttle only (0x01): one hello per CTRL_GAP_MS per link
       // 0x02 voice and 0x03 auth packets must not be throttled
       if (pkt.type === 0x01) {

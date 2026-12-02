@@ -171,18 +171,24 @@ class SimNode {
     const nodes = this.engine ? this.engine.nodes : [];
     const links = getLinksForNode(this, nodes);
 
+    let parentNode = null;
     if (isUpstream) {
-      const parentNode = nodes.find(n => n.endpointName === this.bestParent) || null;
-      if (!parentNode) return;
-      const pl = links.find(l => (l.a === this ? l.b : l.a) === parentNode) || null;
-      if (!pl || parentNode === excludeNode) return;
-      this._enqueue(pkt, parentNode, pl.transport);
-      return;
+      // Send upstream toward bestParent for GW routing; fall through to also deliver locally
+      // to all direct neighbors so adjacent P2P peers (e.g. two adjacent iOS nodes) receive
+      // voice without waiting for the GW relay round-trip (fixes adjacent iOS-to-iOS delivery).
+      parentNode = nodes.find(n => n.endpointName === this.bestParent) || null;
+      if (parentNode) {
+        const pl = links.find(l => (l.a === this ? l.b : l.a) === parentNode) || null;
+        if (pl && parentNode !== excludeNode) this._enqueue(pkt, parentNode, pl.transport);
+      }
     }
 
+    // Flood to all direct neighbors: downstream/hello mode floods all; upstream mode floods
+    // all non-parent links so adjacent P2P peers on a shared BLE/MC link receive directly.
     for (const link of links) {
       const other = link.a === this ? link.b : link.a;
       if (other === excludeNode) continue;
+      if (isUpstream && other === parentNode) continue;  // already sent to parent above
       // Hello-packet throttle only (0x01): 0x02 voice and 0x03 auth must not be throttled
       if (pkt.type === 0x01) {
         const until = this.ctrlUntil[other.id] || 0;
@@ -1040,6 +1046,61 @@ function scenario7() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
+//  SCENARIO 8 — Adjacent iOS-to-iOS P2P voice delivery (regression)
+//  Verifies that two adjacent iOS nodes on the same channel receive each
+//  other's voice directly via their shared MC/BLE link, even when both have
+//  a GW parent that would otherwise cause upstream-only routing.
+//
+//  Topology:  iOS-A(0,0) ←—190m MC—→ iOS-B(190,0)
+//                 ↓ 10m 1M BLE
+//             GW-X(10,0)                (180m from iOS-B — no direct link)
+//
+//  Bug: iOS-A sent upstream to GW only; GW's downstream flood can't reach
+//       iOS-B (too far); iOS-B never heard iOS-A's voice.
+//  Fix: upstream send + fall-through flood to all direct neighbors ensures
+//       iOS-A also sends the MC packet to iOS-B in the same tick.
+// ═══════════════════════════════════════════════════════════════════════════
+function scenario8() {
+  resetIds();
+  const eng = new SimEngine();
+
+  // iOS-A and iOS-B are 190m apart — within MC range (200m), direct link exists.
+  const iosA = mkNode('iOS-A', 'ios',   0, 0, 'P2P', 'CH_1');
+  const iosB = mkNode('iOS-B', 'ios', 190, 0, 'P2P', 'CH_1');
+  // Android GW is 10m from iOS-A (1M BLE link) but 180m from iOS-B (no direct link).
+  // After warm-up iOS-A.bestParent = GW, triggering the upstream routing path.
+  const gw = mkNode('GW-X', 'android', 10, 0, 'GW', 'CH_1');
+  gw.wanOff = false;
+  eng.addNode(iosA); eng.addNode(iosB); eng.addNode(gw);
+
+  warmUp(eng, 10000);
+
+  // Prerequisite: iOS-A must have learned about GW and set bestParent (triggers upstream routing).
+  const hasParent = iosA.bestParent !== '';
+
+  eng.voiceSent = {}; eng.voiceDelivered = {};
+  for (const n of eng.nodes) { n.txCount = n.rxCount = n.rxIgnCount = n.relCount = n.drpCount = 0; }
+  iosA.pttLatched = true;
+
+  eng.runFor(2000);
+
+  const iosBHeard = iosB.rxCount > 0;
+  const pass = hasParent && iosBHeard;
+
+  return {
+    name: 'Adjacent iOS↔iOS P2P delivery (regression)',
+    nodes: 3,
+    channels: 1,
+    result: pass ? 'PASS' : 'FAIL',
+    deliveryPct: iosBHeard ? '100.0' : '0.0',
+    avgHops: eng.avgHops(),
+    queueDrops: eng.nodes.reduce((s, n) => s + n.drpCount, 0),
+    loopCount: eng.loopCount,
+    extra: `iOS-A bestParent="${iosA.bestParent}" hasParent=${hasParent} | iOS-B rxCount=${iosB.rxCount} | GW rxCount=${gw.rxCount} | PASS=${pass}`
+  };
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 //  RESULTS PRINTER
 // ═══════════════════════════════════════════════════════════════════════════
 function pad(s, n, right) {
@@ -1092,6 +1153,7 @@ function printRecommendations(results) {
   const sc5 = results[4];
   const sc6 = results[5];
   const sc7 = results[6];
+  const sc8 = results[7];
 
   console.log('1. Auto-mode GW failover (useMeshRelay.ts):');
   if (sc1.convergenceLog) {
@@ -1182,7 +1244,18 @@ function printRecommendations(results) {
     }
   }
 
-  console.log('\n8. General observations:');
+  console.log('\n8. Adjacent iOS-to-iOS P2P delivery (floodPacket upstream fix):');
+  if (sc8) {
+    if (sc8.result === 'PASS') {
+      console.log('   ✓ Adjacent iOS peers receive voice directly via MC/BLE link when both have a GW parent.');
+      console.log('   • Fix: upstream send no longer returns early; non-parent neighbors are flooded in same tick.');
+    } else {
+      console.log('   ✗ FAIL: adjacent iOS-B did not receive from iOS-A — check floodPacket upstream fall-through.');
+    }
+    console.log('   ' + (sc8.extra || ''));
+  }
+
+  console.log('\n9. General observations:');
   const allPass = results.every(r => r.result !== 'FAIL');
   if (allPass) {
     console.log('   ✓ All scenarios passed. Protocol is robust across density extremes.');
@@ -1203,31 +1276,34 @@ console.log('║  ProxChat Mesh Simulator — Stress-Test Suite                 
 console.log('║  Per-Talker Jitter Buffers / GW-P2P Switching / BLE Auth     ║');
 console.log('║  32-Device / 8-Channel / maxTTL=8                            ║');
 console.log('╚══════════════════════════════════════════════════════════════╝');
-console.log('  Running 7 scenarios (headless simulation)...\n');
+console.log('  Running 8 scenarios (headless simulation)...\n');
 
 const t0 = Date.now();
 
 const results = [];
-process.stdout.write('  [1/7] Rolling Auto WAN Loss & Recovery... ');
+process.stdout.write('  [1/8] Rolling Auto WAN Loss & Recovery... ');
 results.push(scenario1()); console.log(results[0].result);
 
-process.stdout.write('  [2/7] High-Density Room (32 dev, 8 ch)... ');
+process.stdout.write('  [2/8] High-Density Room (32 dev, 8 ch)... ');
 results.push(scenario2()); console.log(results[1].result);
 
-process.stdout.write('  [3/7] Large-Area Sparse Terrain... ');
+process.stdout.write('  [3/8] Large-Area Sparse Terrain... ');
 results.push(scenario3()); console.log(results[2].result);
 
-process.stdout.write('  [4/7] Max Hop Boundary (maxTTL=8)... ');
+process.stdout.write('  [4/8] Max Hop Boundary (maxTTL=8)... ');
 results.push(scenario4()); console.log(results[3].result);
 
-process.stdout.write('  [5/7] iOS Lock-Screen MC→BLE Failover... ');
+process.stdout.write('  [5/8] iOS Lock-Screen MC→BLE Failover... ');
 results.push(scenario5()); console.log(results[4].result);
 
-process.stdout.write('  [6/7] Cascading Radio Chaos Failover... ');
+process.stdout.write('  [6/8] Cascading Radio Chaos Failover... ');
 results.push(scenario6()); console.log(results[5].result);
 
-process.stdout.write('  [7/7] BLE Auth Proxy + Multi-Talker + Echo Suppression... ');
+process.stdout.write('  [7/8] BLE Auth Proxy + Multi-Talker + Echo Suppression... ');
 results.push(scenario7()); console.log(results[6].result);
+
+process.stdout.write('  [8/8] Adjacent iOS↔iOS P2P delivery (regression)... ');
+results.push(scenario8()); console.log(results[7].result);
 
 console.log(`\n  All scenarios completed in ${Date.now() - t0}ms real time.\n`);
 
