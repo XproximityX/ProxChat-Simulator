@@ -80,6 +80,7 @@ td select{background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radiu
 <div id="app">
   <div id="toolbar">
     <button id="btn-hybrid" title="Load 2 iPhones + 2 Android Relays + 2 distant iPhones + 1 GW">📡 Hybrid Scenario</button>
+    <button id="btn-tiers" title="FREE on a PRO channel (quota), PRO without WAN carried by a FREE node, remote HQ">🎟 Tier Scenario</button>
     <button id="btn-addi">+ iOS</button>
     <button id="btn-adda">+ Android</button>
     <button id="btn-fit">⊙ Fit</button>
@@ -90,6 +91,11 @@ td select{background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radiu
     <button id="btn-kill-mc"  class="danger" title="Toggle WiFi/MC on all iOS nodes">📶 WiFi</button>
     <button id="btn-kill-ble" class="danger" title="Toggle BLE on all nodes">🔵 BLE</button>
     <button id="btn-restore"  title="Restore all kill switches">✓ Restore</button>
+    <div class="sep"></div>
+    <span style="color:#64748b;font-size:11px">Quota clock:</span>
+    <select id="quota-clock" title="How fast FREE quota minutes burn (1x = real time)" style="background:#0f172a;color:#e2e8f0;border:1px solid #475569;border-radius:3px;font-size:11px">
+      <option value="1">1×</option><option value="60">60×</option><option value="200">200×</option>
+    </select>
     <div class="sep"></div>
     <span id="sim-status" style="color:#64748b;font-size:11px">● SIM RUNNING</span>
   </div>
@@ -115,11 +121,27 @@ td select{background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radiu
         </div>
         <div class="prop-row">
           <span class="prop-label">Channel</span>
-          <select id="sb-ch"><option value="CH_1">CH_1</option><option value="CH_2">CH_2</option><option value="CH_3">CH_3</option><option value="CH_4">CH_4</option><option value="CH_5">CH_5</option><option value="CH_6">CH_6</option><option value="CH_7">CH_7</option><option value="CH_8">CH_8</option><option value="">— (none)</option></select>
+          <select id="sb-ch"><option value="CH_1">CH_1</option><option value="CH_2">CH_2</option><option value="CH_3">CH_3</option><option value="CH_4">CH_4</option><option value="CH_5">CH_5</option><option value="CH_6">CH_6</option><option value="CH_7">CH_7</option><option value="CH_8">CH_8</option><option value="Alpha">Alpha (free)</option><option value="Bravo">Bravo (free)</option><option value="Ops">Ops (PIN)</option><option value="">— (none)</option></select>
+        </div>
+        <div class="prop-row">
+          <span class="prop-label">Tier</span>
+          <select id="sb-tier"><option value="PRO">PRO (T2)</option><option value="FREE">FREE (T1)</option><option value="RELAY">RELAY (T0)</option></select>
+        </div>
+        <div class="prop-row" id="sb-quota-row">
+          <span class="prop-label">WAN quota (min)</span>
+          <span><input id="sb-quota" type="number" min="0" max="30" step="0.5" style="width:62px"> <button class="kill-btn" id="sb-quota-reset" title="New UTC day: 30 min">↺30</button></span>
+        </div>
+        <div class="prop-row">
+          <span class="prop-label">Channel PIN</span>
+          <input id="sb-pin" type="text" maxlength="8" placeholder="(none)" style="width:80px">
         </div>
         <div class="prop-row" id="sb-locked-row">
           <span class="prop-label">🔒 Locked/BG</span>
           <button class="kill-btn" id="sb-locked">OFF</button>
+        </div>
+        <div class="prop-row" id="sb-suspend-row">
+          <span class="prop-label">💤 iOS Suspended</span>
+          <button class="kill-btn" id="sb-suspend" title="App frozen in background: neighbours queue BLE frames (cap 12/link)">OFF</button>
         </div>
         <h3 style="margin-top:8px">Kill Switches</h3>
         <div class="kill-row">
@@ -147,6 +169,13 @@ td select{background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radiu
           <span>Peers: </span><b id="sb-peers">0</b><br>
           <span>Auth: </span><b id="sb-auth" style="color:#a3e635">—</b>
         </div>
+        <div class="route-info" id="sb-bridge">
+          <span>Role: </span><b id="sb-role">—</b><br>
+          <span>LiveKit: </span><b id="sb-lk">—</b><br>
+          <span>WAN proxy: </span><b id="sb-proxy">—</b><br>
+          <span>STATUS heard: </span><b id="sb-status">0</b><br>
+          <span>RX via WAN: </span><b id="sb-rxwan">0</b> <span>| BLE held: </span><b id="sb-held">0</b>
+        </div>
         <div style="margin-top:6px">
           <button id="sb-auth-req" style="width:100%;padding:3px;background:#1e3a5f;border:1px solid #3b82f6;color:#93c5fd;border-radius:3px;cursor:pointer;font-size:11px">&#128273; Auth via GW (0x03)</button>
         </div>
@@ -163,7 +192,7 @@ td select{background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radiu
   <div id="bottom">
     <div id="node-list"><table id="node-table">
       <thead><tr>
-        <th>Node</th><th>Mode</th><th>Channel</th><th>Locked</th>
+        <th>Node</th><th>Mode</th><th>Tier</th><th>Quota</th><th>Channel</th><th>Locked</th><th>💤</th>
         <th>WAN</th><th>WiFi</th><th>BLE</th>
         <th>Hold PTT</th><th>Latch TX</th>
         <th>TX | RX | ↩ | ✗</th><th>hops|parent</th>
@@ -189,6 +218,653 @@ var LINK_Q_MAX      = 10;      // per-link queue cap
 var TRAVEL_BASE_MS  = 55;      // propagation base delay
 var TRAVEL_PER_M    = 0.08;    // ms per meter
 
+// ════ BEGIN SHARED TIER/WAN BLOCK ════════════════════════════════════════════
+// Identical in server.js and stress-test.js (synced by tools: keep free of backticks, dollar-brace and backslashes).
+// Mirrors Client 0e37197 + a89a520:
+//   src/types/session.ts        RELAY / FREE / PRO tiers, Alpha+Bravo, 30-minute daily WAN quota
+//   src/mesh/WanBridge.ts       STATUS, PRO gateway WAN sharing, T2-via-T1 proxy (PROXY_WAN_REQ/RES/PING/END)
+//   src/utils/participants.ts   case-insensitive participant merge that folds GW:/P2P:/proxy- names
+//   src/mesh/useMeshRelay.ts    a gateway without WAN runs as P2P; Android GW->P2P skips the 450 ms debounce
+//   MeshNearbyModule.kt/.swift  in-place role switch (previousName, repeated hellos), per-link BLE tx queues
+// Simulator rules for FREE (T1): Alpha/Bravo free of charge; a PRO (T2) channel heard over BLE (STATUS) can be joined
+// while the daily quota lasts; at 0 the node falls back to its Alpha/Bravo channel and keeps WAN + BLE.
+// A PRO without WAN carried by a FREE/PRO device (T2-via-T1) is never billed to either side.
+var FREE_CHANNELS = ['Alpha', 'Bravo'];
+var FREE_WAN_MINUTES = 30;          // FREE_WAN_SEC = 1800 per UTC day
+var STATUS_MS = 6000;
+var STATUS_TTL_MS = 20000;          // WanBridge PEER_TTL_MS
+var BRIDGE_TICK_MS = 1000;          // useWanBridge setInterval
+var ASK_RETRY_MS = 3000;
+var ASK_TRIES = 4;
+var PING_MS = 12000;
+var PROXY_SILENCE_MS = 40000;
+var AVOID_MS = 60000;
+var AVOID_SILENT_MS = 15000;
+var AUTH_BLOCK_MS = 15000;
+var MAX_PROXIES = 3;
+var PROXY_CONNECT_MS = 400;         // POST /proxy-token + LiveKit connect
+var WAN_LATENCY_MS = 40;            // LiveKit one-way (audio track or data packet)
+var MAX_QUOTA_STEP_MS = 30000;      // useWanQuota MAX_STEP_SEC
+var GW_DEMOTE_MS = { android: 1200, ios: 1950 };  // Android: NET_LOST_MS then immediate start(); iOS: probe + 450 ms
+var GW_PROMOTE_MS = 450;            // useMeshRelay restart debounce
+var ROLE_HELLO_REPEAT_MS = [200, 700];
+var BLE_TXQ_MAX = { ios: 12, android: 10 };       // Swift txQueues cap / Kotlin LINK_Q_MAX
+var VOICE_SAMPLE_RATE = 8000;
+var FRAME_SAMPLES = 160;            // 20 ms at 8 kHz
+var CAPTURE_RATE = { ios: 8000, android: 16000 };  // Android resamples its capture down to SAMPLE_RATE
+var WIRE_MAX_CHARS = 24;
+var FLAG_GW = 1;                    // packet header flags (MeshNearbyModule.kt)
+var FLAG_WAN = 2;                   // frame injected from LiveKit: always flooded, never a radio neighbour
+
+function normName(s) { return String(s == null ? '' : s).trim().toLowerCase(); }
+function bareName(s) { return String(s == null ? '' : s).replace(/^(GW|P2P):/, ''); }
+function displayIdentity(id) { return String(id == null ? '' : id).replace(/^proxy-/i, ''); }
+function isFreeChannel(ch) {
+  var n = normName(ch);
+  for (var i = 0; i < FREE_CHANNELS.length; i++) if (FREE_CHANNELS[i].toLowerCase() === n) return true;
+  return false;
+}
+function sameChannel(a, b) { return !!a && !!b && normName(a) === normName(b); }
+function matchesWire(raw, value, full) {
+  return normName(value) === normName(full) ||
+    (String(raw).length >= WIRE_MAX_CHARS && normName(full).indexOf(normName(value)) === 0);
+}
+function mergeNames(lists) {
+  var out = {}, order = [];
+  for (var i = 0; i < lists.length; i++) {
+    for (var j = 0; j < lists[i].length; j++) {
+      var raw = String(lists[i][j]), key = normName(raw);
+      if (key && !Object.prototype.hasOwnProperty.call(out, key)) { out[key] = raw.trim(); order.push(key); }
+    }
+  }
+  return order.map(function(k) { return out[k]; });
+}
+// participants.ts mergeParticipants: LiveKit + server roster + mesh peers tuned to the channel
+function mergeParticipants(channel, liveKit, server, peers) {
+  var known = mergeNames([liveKit, server]);
+  var extra = [];
+  for (var i = 0; i < peers.length; i++) {
+    var p = peers[i];
+    if (!p.channel || !matchesWire(p.channel, p.channel, channel)) continue;
+    var bare = bareName(p.name), dup = false;
+    for (var k = 0; k < known.length; k++) if (matchesWire(p.name, bare, known[k])) { dup = true; break; }
+    if (!dup) extra.push(bare);
+  }
+  return mergeNames([known, extra]);
+}
+
+// ─── environment helpers (node.engine supplies now/nodes/nextPid/schedule/log/stats) ───
+function envNow(n) { return n.engine.now(); }
+function bump(env, key, d) { env.stats[key] = (env.stats[key] || 0) + (d == null ? 1 : d); }
+function maxStat(env, key, v) { if (!(env.stats[key] >= v)) env.stats[key] = v; }
+function simLog(n, dir, msg) { if (n.engine && n.engine.log) n.engine.log(dir, msg); }
+function findNodeByName(env, name) {
+  var k = normName(bareName(name)), list = env.nodes;
+  for (var i = 0; i < list.length; i++) if (normName(list[i].name) === k) return list[i];
+  return null;
+}
+function isSelf(n, sender) { return sender === n.endpointName || (!!n.previousName && sender === n.previousName); }
+function aliasOf(sender) { return sender.indexOf('GW:') === 0 ? sender.slice(3) : 'GW:' + sender; }
+// handlePacket peer-table update. The talker of a WAN frame is not a radio neighbour, and the same user
+// after a GW<->P2P switch replaces its old entry instead of counting twice. Returns true if updated.
+function notePeer(n, pkt, rssi, now) {
+  if (!pkt.sender || isSelf(n, pkt.sender) || (pkt.flags & FLAG_WAN)) return false;
+  var ex = n.peers[pkt.sender] || {};
+  n.peers[pkt.sender] = {
+    gwHops: pkt.gwHops,
+    reportedParent: pkt.type === 0x01 ? (pkt.body || '') : (ex.reportedParent || ''),
+    rssi: rssi, ts: now, ch: pkt.ch || ''
+  };
+  var alias = aliasOf(pkt.sender);
+  if (n.peers[alias]) { delete n.peers[alias]; bump(n.engine, 'peerAliasReplaced'); }
+  return true;
+}
+function lookupCi(map, key) {
+  for (var k in map) if (normName(k) === normName(key)) return map[k];
+  return '';
+}
+function channelPin(env, ch) { return lookupCi(env.channelPins || {}, ch); }
+function pinOk(n, ch) { var need = channelPin(n.engine, ch); return !need || need === lookupCi(n.pins, ch); }
+function hasWan(n) { return !n.wanOff && n.tier !== 'RELAY' && !n.suspended; }
+function t2Admitted(n, ch) {
+  return n.tier === 'FREE' && n.t2Admitted && sameChannel(n.channel, ch) && n.wanQuotaMinutes > 0;
+}
+function channelAllowed(n, ch) {
+  if (!ch || n.tier === 'RELAY') return false;
+  if (n.tier === 'FREE') return isFreeChannel(ch) || t2Admitted(n, ch);
+  return true;
+}
+// LiveKit room membership. PRO joins as a gateway (P2P-mode PRO models offline_p2p, as before);
+// FREE always has WAN access on the channels its tier allows (rule 1).
+function inLiveKit(n, ch) {
+  if (!hasWan(n) || !sameChannel(n.activeChannel, ch)) return false;
+  if (!channelAllowed(n, ch) || !pinOk(n, ch)) return false;
+  return n.tier === 'FREE' || n.isGW;
+}
+function liveProxies(n) {
+  var out = [];
+  if (!hasWan(n)) return out;
+  for (var k in n.proxies) if (n.proxies[k].live) out.push(n.proxies[k]);
+  return out;
+}
+function roomIdentities(env, ch) {
+  var out = [], list = env.nodes;
+  for (var i = 0; i < list.length; i++) {
+    var n = list[i];
+    if (inLiveKit(n, ch)) out.push(n.name);
+    var ps = liveProxies(n);
+    for (var j = 0; j < ps.length; j++) if (sameChannel(ps[j].channel, ch)) out.push('proxy-' + ps[j].t2);
+  }
+  return out;
+}
+function freshPeers(n) {
+  var now = envNow(n), out = [];
+  for (var nm in n.peers) {
+    var p = n.peers[nm];
+    if (now - p.ts <= PEER_TTL_MS) out.push({ name: nm, channel: p.ch || '', gateway: nm.indexOf('GW:') === 0 });
+  }
+  return out;
+}
+// What one device would show as the participant list of channel ch (deduplicated) and the raw entry count.
+function channelView(n, ch) {
+  var env = n.engine, room = roomIdentities(env, ch).map(displayIdentity);
+  var liveKit = inLiveKit(n, ch) ? room : [];
+  var server = hasWan(n) ? room : [];
+  var self = sameChannel(n.activeChannel, ch) ? [n.name] : [];
+  var peers = freshPeers(n), raw = self.length + liveKit.length + server.length;
+  for (var i = 0; i < peers.length; i++) if (sameChannel(peers[i].channel, ch)) raw++;
+  return { names: mergeParticipants(ch, self.concat(liveKit), server, peers), raw: raw };
+}
+
+// ─── tier state ───
+function initTierState(n) {
+  n.tier = 'PRO';               // servers before the tier system: every account was pro (parseTier)
+  n.wanQuotaMinutes = null;     // null = not metered
+  n.freeHome = FREE_CHANNELS[0];
+  n.t2Admitted = false;
+  n.pins = {};
+  n.suspended = false;
+  n.previousName = '';
+  n.roleSwitches = 0;
+  n.statuses = {};
+  n.proxies = {};
+  n.request = null;
+  n.avoid = {};
+  n.askBlockedUntil = 0;
+  n.statusSig = '';
+  n.statusAt = -1e12;
+  n.quotaAt = 0;
+  n.bleHold = {};
+  n.rxWanCount = 0;
+  n.freeEvictions = 0;
+  n._roleInit = false;
+  n._lastEp = '';
+  n._autoGwPromoteAt = 0;
+}
+function setNodeTier(n, tier) {
+  if (tier !== 'RELAY' && tier !== 'FREE' && tier !== 'PRO') return false;
+  n.tier = tier;
+  n.wanQuotaMinutes = tier === 'FREE' ? FREE_WAN_MINUTES : null;
+  n.t2Admitted = false;
+  if (tier === 'FREE') {
+    if (isFreeChannel(n.channel)) n.freeHome = n.channel;
+    else if (n.channel) n.channel = n.freeHome;
+  }
+  simLog(n, 'SYS', n.name + ' tier -> ' + tier);
+  return true;
+}
+function t2Detected(n, ch) {
+  var now = envNow(n);
+  for (var k in n.statuses) {
+    var s = n.statuses[k];
+    if (s.tier === 'pro' && now - s.at < STATUS_TTL_MS && sameChannel(s.activeChannel, ch)) return true;
+  }
+  return false;
+}
+// Channel change requested by the user (or a scenario). FREE may only take a PRO channel it hears over BLE.
+function setNodeChannel(n, ch) {
+  ch = ch || '';
+  if (n.tier !== 'FREE' || ch === '' || isFreeChannel(ch)) {
+    n.channel = ch;
+    n.t2Admitted = false;
+    if (n.tier === 'FREE' && ch) n.freeHome = ch;
+    return { ok: true };
+  }
+  var why = '';
+  if (!(n.wanQuotaMinutes > 0)) why = 'no WAN minutes left today';
+  else if (!t2Detected(n, ch)) why = ch + ' not detected over BLE';
+  if (why) {
+    bump(n.engine, 'freeJoinRefused');
+    simLog(n, 'WARN', n.name + ' (FREE) cannot join ' + ch + ': ' + why);
+    return { ok: false, reason: why };
+  }
+  n.channel = ch;
+  n.t2Admitted = true;
+  n.quotaAt = envNow(n);
+  bump(n.engine, 'freeT2Joins');
+  simLog(n, 'SYS', n.name + ' (FREE) joined PRO channel ' + ch + ' on quota (' + n.wanQuotaMinutes.toFixed(1) + ' min left)');
+  return { ok: true };
+}
+function evictFree(n, why) {
+  var from = n.channel;
+  n.channel = n.freeHome || FREE_CHANNELS[0];
+  n.t2Admitted = false;
+  n.freeEvictions++;
+  bump(n.engine, 'freeEvictions');
+  simLog(n, 'WARN', n.name + ' (FREE) left ' + from + ' -> ' + n.channel + ': ' + why);
+}
+
+// ─── control messages (type 0x03, flooded) ───
+function sendControl(n, body) {
+  if (n.bleOff || n.suspended) return;
+  var pid = n.engine.nextPid();
+  n.markSeen(pid);
+  var pkt = n.buildPacket(0x03, MAX_TTL, pid, body);
+  n.floodPacket(pkt, null);
+  bump(n.engine, 'ctrl_' + body.type);
+}
+function onControl(n, body, sender) {
+  var who = bareName(sender), key = normName(who);
+  if (body.type === 'STATUS') {
+    if (!n.statuses[key]) delete n.avoid[key];   // back in range: worth another try
+    n.statuses[key] = {
+      name: who,
+      tier: body.tier === 'free' || body.tier === 'pro' ? body.tier : 'relay',
+      wan: body.wan === true,
+      needsWanProxy: body.needsWanProxy === true,
+      activeChannel: String(body.activeChannel || ''),
+      at: envNow(n)
+    };
+  } else if (body.type === 'PROXY_WAN_REQ') {
+    if (isForMe(n, body)) serveProxy(n, body, sender);
+  } else if (body.type === 'PROXY_WAN_PING') {
+    if (isForMe(n, body)) {
+      var p = n.proxies[key];
+      replyProxy(n, body.reqId, p && p.reqId === body.reqId && p.live ? null : { status: 0, error: 'Proxy gone' });
+      bump(n.engine, 'proxyPingsAnswered');
+    }
+  } else if (body.type === 'PROXY_WAN_RES') {
+    onProxyReply(n, body);
+  } else if (body.type === 'PROXY_WAN_END') {
+    if (n.request && n.request.id === body.reqId) n.request = null;
+    var p2 = n.proxies[key];
+    if (p2 && p2.reqId === body.reqId) closeProxy(n, key, 'released', false);
+  }
+}
+function isForMe(n, body) {
+  var to = String(body.to || '');
+  return to !== '' && matchesWire('P2P:' + to, to, n.name);
+}
+
+// ─── JS bridge tick (WanBridge.tick + useWanQuota tick), paused while iOS is suspended ───
+function bridgeTick(n) {
+  if (n.suspended) return;
+  var now = envNow(n);
+  for (var k in n.statuses) if (now - n.statuses[k].at >= STATUS_TTL_MS) delete n.statuses[k];
+  var wd = 0;
+  for (var pidKey in n.wanDelivered) { if (++wd > 4096) { n.wanDelivered = {}; break; } }  // BLE copy never came
+  if (n.tier === 'FREE' && n.t2Admitted) {
+    if (!sameChannel(n.channel, n.activeChannel)) n.t2Admitted = false;
+    else {
+      var step = Math.min(MAX_QUOTA_STEP_MS, Math.max(0, now - n.quotaAt));
+      n.quotaAt = now;
+      var scale = n.engine.quotaScale || 1;
+      n.wanQuotaMinutes = Math.max(0, n.wanQuotaMinutes - step * scale / 60000);
+      bump(n.engine, 'quotaChargedMs', step * scale);
+      if (n.wanQuotaMinutes <= 0) { n.wanQuotaMinutes = 0; evictFree(n, 'daily WAN quota used up'); }
+    }
+  }
+  var needed = needsProxy(n);
+  sendStatus(n, now, needed);
+  manageRequest(n, now, needed);
+  checkProxies(n, now);
+}
+function sendStatus(n, now, needed) {
+  var body = { type: 'STATUS', tier: n.tier.toLowerCase(), wan: hasWan(n), needsWanProxy: needed, activeChannel: n.activeChannel };
+  var sig = JSON.stringify(body);
+  if (sig === n.statusSig && now - n.statusAt < STATUS_MS) return;
+  n.statusSig = sig;
+  n.statusAt = now;
+  sendControl(n, body);
+}
+
+// ─── PRO without WAN: find a carrier (T2-via-T1) ───
+function needsProxy(n) {
+  if (n.tier !== 'PRO' || hasWan(n) || n.isGW || !n.activeChannel || isFreeChannel(n.activeChannel)) return false;
+  var peers = freshPeers(n);
+  for (var i = 0; i < peers.length; i++) {
+    if (peers[i].gateway && sameChannel(peers[i].channel, n.activeChannel)) return false;  // a gateway bridges us
+  }
+  return true;
+}
+function manageRequest(n, now, needed) {
+  var r = n.request;
+  if (r && (!needed || !sameChannel(r.channel, n.activeChannel))) {
+    sendControl(n, { type: 'PROXY_WAN_END', reqId: r.id, to: r.carrier });
+    n.request = null;
+  }
+  if (!needed || now < n.askBlockedUntil) return;
+  var cur = n.request;
+  if (cur) {
+    if (cur.on) {
+      // A missing STATUS is not a reason to leave: a carrier with its screen off still answers pings.
+      var st = n.statuses[normName(cur.carrier)];
+      if (now - cur.heardAt > PROXY_SILENCE_MS || (st && st.wan === false)) giveUp(n, now, cur.carrier, AVOID_MS);
+      else if (now - cur.sentAt > PING_MS) {
+        cur.sentAt = now;
+        sendControl(n, { type: 'PROXY_WAN_PING', reqId: cur.id, to: cur.carrier });
+      }
+    } else if (now - cur.sentAt > ASK_RETRY_MS) {
+      if (cur.tries >= ASK_TRIES) giveUp(n, now, cur.carrier, AVOID_SILENT_MS);
+      else askCarrier(n, cur, now);
+    }
+    if (n.request) return;
+  }
+  var cands = [];
+  for (var k in n.statuses) {
+    var s = n.statuses[k];
+    if (s.wan && s.tier !== 'relay' && now >= (n.avoid[k] || 0)) cands.push(s);
+  }
+  if (cands.length === 0) return;
+  cands.sort(function(a, b) {
+    return a.tier === b.tier ? (a.name < b.name ? -1 : 1) : (a.tier === 'free' ? -1 : 1);
+  });
+  n.request = { id: 'r' + n.id + '-' + n.engine.nextPid(), carrier: cands[0].name, channel: n.activeChannel,
+                on: false, sentAt: 0, tries: 0, heardAt: now };
+  askCarrier(n, n.request, now);
+}
+function askCarrier(n, r, now) {
+  r.sentAt = now;
+  r.tries++;
+  simLog(n, 'SYS', n.name + ' asks ' + r.carrier + ' to carry ' + r.channel + ' (try ' + r.tries + ')');
+  sendControl(n, { type: 'PROXY_WAN_REQ', reqId: r.id, to: r.carrier, t2AuthToken: 'pro:' + n.name,
+                   channelName: r.channel, pin: lookupCi(n.pins, r.channel) });
+}
+function giveUp(n, now, carrier, avoidMs) {
+  n.avoid[normName(carrier)] = now + avoidMs;
+  n.request = null;
+}
+function onProxyReply(n, body) {
+  var r = n.request;
+  if (!r || r.id !== body.reqId) return;
+  var now = envNow(n);
+  if (body.ok === true) {
+    if (!r.on) { simLog(n, 'SYS', r.carrier + ' carries ' + r.channel + ' for ' + n.name); bump(n.engine, 'proxyAccepted'); }
+    r.on = true;
+    r.heardAt = now;
+    return;
+  }
+  simLog(n, 'WARN', n.name + ' proxy refused (' + body.status + ' ' + (body.error || '') + ')');
+  bump(n.engine, 'proxyRefused_' + body.status);
+  n.request = null;
+  if (body.status === 401) n.askBlockedUntil = now + AUTH_BLOCK_MS;
+  else if (body.status === 403 || body.status === 404) n.askBlockedUntil = now + AVOID_MS;  // no other carrier can help
+  else giveUp(n, now, r.carrier, AVOID_MS);
+}
+
+// ─── Device with WAN: carry a PRO user's channel ───
+function replyProxy(n, reqId, err) {
+  sendControl(n, err ? { type: 'PROXY_WAN_RES', reqId: reqId, ok: false, status: err.status, error: err.error }
+                     : { type: 'PROXY_WAN_RES', reqId: reqId, ok: true });
+}
+// Server side of POST /proxy-token
+function proxyTokenCheck(env, token, ch, pin, sender) {
+  var user = String(token).indexOf('pro:') === 0 ? findNodeByName(env, String(token).slice(4)) : null;
+  if (!user || user.tier !== 'PRO') return { status: 401, error: 'Not a Pro session' };
+  var need = channelPin(env, ch);
+  if (need && need !== pin) return { status: 403, error: 'Wrong PIN' };
+  if (!matchesWire(sender, bareName(sender), user.name)) return { status: 403, error: 'Token does not match sender' };
+  return null;
+}
+function serveProxy(n, body, sender) {
+  var ch = String(body.channelName || '');
+  if (n.tier === 'RELAY' || !hasWan(n) || !ch || typeof body.t2AuthToken !== 'string') return;
+  var key = normName(bareName(sender)), cur = n.proxies[key];
+  if (cur && sameChannel(cur.channel, ch)) {
+    cur.reqId = String(body.reqId);   // a retry, or a new request for what we already carry
+    if (cur.live) replyProxy(n, body.reqId, null);
+    return;
+  }
+  if (cur) closeProxy(n, key, 'channel changed', false);
+  var count = 0;
+  for (var k in n.proxies) count++;
+  if (count >= MAX_PROXIES) { replyProxy(n, body.reqId, { status: 503, error: 'Busy' }); return; }
+  var p = { t2: bareName(sender), channel: ch, reqId: String(body.reqId), live: false, since: envNow(n) };
+  n.proxies[key] = p;
+  n.engine.schedule(PROXY_CONNECT_MS, function() {
+    if (n.proxies[key] !== p) return;
+    var err = hasWan(n) ? proxyTokenCheck(n.engine, body.t2AuthToken, ch, String(body.pin || ''), sender)
+                        : { status: 0, error: 'Carrier lost WAN' };
+    if (err) { delete n.proxies[key]; replyProxy(n, p.reqId, err); return; }
+    p.live = true;
+    p.since = envNow(n);
+    bump(n.engine, 'proxiesOpened');
+    simLog(n, 'SYS', n.name + ' carries ' + ch + ' for ' + p.t2 + ' (unmetered)');
+    replyProxy(n, p.reqId, null);
+  });
+}
+function checkProxies(n, now) {
+  for (var key in n.proxies) {
+    var p = n.proxies[key], s = n.statuses[key];
+    if (!hasWan(n)) closeProxy(n, key, 'our WAN is gone', true);
+    else if (!s) {
+      // Native hellos continue while the other phone's screen is off and its STATUS timer sleeps.
+      var near = false, peers = freshPeers(n);
+      for (var i = 0; i < peers.length; i++) {
+        if (!peers[i].gateway && matchesWire(peers[i].name, bareName(peers[i].name), p.t2) &&
+            sameChannel(peers[i].channel, p.channel)) { near = true; break; }
+      }
+      if (!near && now - p.since > STATUS_TTL_MS) closeProxy(n, key, 'out of BLE range', true);
+    }
+    // Ignore a status older than the request, and never judge by the GW: name (a89a520).
+    else if (s.at <= p.since) continue;
+    else if (s.wan) closeProxy(n, key, 'has its own WAN', true);
+    else if (!s.needsWanProxy || !sameChannel(s.activeChannel, p.channel)) closeProxy(n, key, 'no longer needed', true);
+  }
+}
+function closeProxy(n, key, why, notify) {
+  var p = n.proxies[key];
+  if (!p) return;
+  delete n.proxies[key];
+  bump(n.engine, 'proxiesClosed');
+  simLog(n, 'SYS', n.name + ' stopped carrying ' + p.channel + ' for ' + p.t2 + ': ' + why);
+  if (notify) sendControl(n, { type: 'PROXY_WAN_END', reqId: p.reqId });
+}
+
+// ─── Voice across WAN (LiveKit). Mesh frames keep their pid, so the duplicate cache covers BLE and WAN ───
+function bridgesChannel(n, ch) {
+  if (n.tier !== 'PRO' || !n.isGW || !inLiveKit(n, ch)) return false;
+  var peers = freshPeers(n);
+  for (var i = 0; i < peers.length; i++) if (!peers[i].gateway && sameChannel(peers[i].channel, ch)) return true;
+  return false;
+}
+// injectOne: buildPacket(0x02, MAX_TTL, pid, isGw=false, sender, channel, body, FLAG_WAN)
+function wanFrame(n, pkt) {
+  return { type: pkt.type, ttl: MAX_TTL, pid: pkt.pid, flags: FLAG_WAN, gwHops: n.gwHops,
+           sender: pkt.sender, ch: pkt.ch, body: pkt.body };
+}
+function checkFrame(env, pkt) {
+  var b = pkt.body;
+  if (!b || b.sr !== VOICE_SAMPLE_RATE || b.n !== FRAME_SAMPLES) bump(env, 'badFrames');
+}
+function playVoice(n, pkt, viaWan) {
+  if (n.wanDelivered[pkt.pid]) {
+    n.rxEchoCount++;
+    delete n.wanDelivered[pkt.pid];
+    bump(n.engine, 'echoSuppressed');
+    return;
+  }
+  n.rxCount++;
+  if (viaWan) n.rxWanCount++;
+  checkFrame(n.engine, pkt);
+  if (n.engine.recordDelivery) n.engine.recordDelivery(pkt.pid, n.id, n.activeChannel);
+}
+// MeshNearbyModule.injectWanVoice(data, channel, play, flood)
+function injectWanVoice(n, pkt, play, flood) {
+  if (n.suspended) return;
+  if (!n.markSeen(pkt.pid)) { bump(n.engine, 'wanDupDropped'); return; }
+  if (play && sameChannel(n.activeChannel, pkt.ch) && !isSelf(n, pkt.sender)) playVoice(n, pkt, true);
+  if (flood) { bump(n.engine, 'wanInjected'); n.floodPacket(wanFrame(n, pkt), null); }
+}
+// TOPIC_UP: a mesh frame published to every member of the channel's LiveKit room
+function wanUplink(from, pkt) {
+  var env = from.engine;
+  bump(env, 'wanUp');
+  env.schedule(WAN_LATENCY_MS, function() {
+    var list = env.nodes;
+    for (var i = 0; i < list.length; i++) {
+      var m = list[i];
+      if (m === from) continue;
+      if (inLiveKit(m, pkt.ch)) injectWanVoice(m, pkt, true, bridgesChannel(m, pkt.ch));
+      var ps = liveProxies(m);
+      for (var j = 0; j < ps.length; j++) {
+        // Silent on the carrier unless it is in the channel itself (a89a520)
+        if (sameChannel(ps[j].channel, pkt.ch)) injectWanVoice(m, pkt, sameChannel(m.activeChannel, pkt.ch), true);
+      }
+    }
+  });
+}
+// Our own mic while in a LiveKit room: audio track to every member, TOPIC_DOWN data to those who asked
+function wanTalk(n, pkt) {
+  var ch = pkt.ch;
+  if (!inLiveKit(n, ch)) return;
+  var env = n.engine, list = env.nodes;
+  for (var i = 0; i < list.length; i++) {
+    var m = list[i];
+    if (m !== n && inLiveKit(m, ch)) m.wanDelivered[pkt.pid] = true;   // BLE copy will be echo-suppressed
+  }
+  env.schedule(WAN_LATENCY_MS, function() {
+    for (var i2 = 0; i2 < list.length; i2++) {
+      var m2 = list[i2];
+      if (m2 === n) continue;
+      if (inLiveKit(m2, ch) && m2.wanDelivered[pkt.pid]) {
+        delete m2.wanDelivered[pkt.pid];
+        m2.rxCount++;
+        m2.rxWanCount++;
+        checkFrame(env, pkt);
+        if (env.recordDelivery) env.recordDelivery(pkt.pid, m2.id, m2.activeChannel);
+        m2.wanDelivered[pkt.pid] = true;
+        if (bridgesChannel(m2, ch)) injectWanVoice(m2, pkt, false, true);   // relay, never play twice
+      }
+      var ps = liveProxies(m2);
+      for (var j = 0; j < ps.length; j++) {
+        if (sameChannel(ps[j].channel, ch)) injectWanVoice(m2, pkt, false, true);
+      }
+    }
+  });
+}
+// MeshVoiceTap kind "mesh": a BLE frame heard for the first time that has neither passed a gateway
+// (FLAG_GW, already on LiveKit) nor come from WAN (FLAG_WAN) — no WAN -> BLE -> WAN loops
+function wanTapMesh(n, pkt) {
+  if (pkt.type !== 0x02 || !pkt.ch || (pkt.flags & (FLAG_GW | FLAG_WAN))) return;
+  if (bridgesChannel(n, pkt.ch)) wanUplink(n, pkt);
+  // Anyone on a carried channel goes out once (a89a520): through their own proxy if they have one, else any.
+  var ps = liveProxies(n);
+  for (var i = 0; i < ps.length; i++) {
+    if (sameChannel(ps[i].channel, pkt.ch)) { bump(n.engine, 'proxyUp'); wanUplink(n, pkt); return; }
+  }
+}
+
+// ─── In-place GW <-> P2P role switch (a89a520) ───
+function roleTick(n, now) {
+  if (!n._roleInit) {
+    n._roleInit = true;
+    n._autoGwActive = !n.wanOff;
+    n._wanWasOff = n.wanOff;
+    n._lastEp = n.endpointName;
+  }
+  var gwMode = (n.mode === 'GW' || n.mode === 'Auto') && n.tier === 'PRO';
+  if (!gwMode) {
+    n._autoGwActive = !n.wanOff;
+    n._autoGwDemoteAt = 0;
+    n._autoGwPromoteAt = 0;
+    n._wanWasOff = n.wanOff;
+  } else if (!n.suspended) {
+    if (n.wanOff && !n._wanWasOff) {
+      n._autoGwDemoteAt = now + (GW_DEMOTE_MS[n.platform] || 1950);
+      n._autoGwPromoteAt = 0;
+      if (n.engine.event) n.engine.event('wan_cut', n.name);
+    }
+    if (!n.wanOff && n._wanWasOff) {
+      n._autoGwDemoteAt = 0;
+      n._autoGwPromoteAt = n._autoGwActive ? 0 : now + GW_PROMOTE_MS;
+      if (n.engine.event) n.engine.event('wan_up', n.name);
+    }
+    if (n._autoGwDemoteAt > 0 && now >= n._autoGwDemoteAt) {
+      n._autoGwActive = false;
+      n._autoGwDemoteAt = 0;
+      if (n.engine.event) n.engine.event('gw_demoted', n.name);
+    }
+    if (n._autoGwPromoteAt > 0 && now >= n._autoGwPromoteAt) {
+      n._autoGwActive = true;
+      n._autoGwPromoteAt = 0;
+      if (n.engine.event) n.engine.event('gw_promoted', n.name);
+    }
+    n._wanWasOff = n.wanOff;
+  }
+  var ep = n.endpointName;
+  if (ep !== n._lastEp) { onRoleSwitch(n, n._lastEp); n._lastEp = ep; }
+}
+// startMeshNode with the same user: keep links, remember the old name, repeat hellos
+function onRoleSwitch(n, prev) {
+  n.previousName = prev;
+  delete n.peers[n.endpointName];
+  n.bestParent = '';
+  n.gwHops = 255;
+  n.roleSwitches++;
+  bump(n.engine, 'roleSwitches');
+  if (n.platform === 'android') bump(n.engine, 'radioRestarts');   // restartRadio("role switch"): GATT links kept
+  simLog(n, 'SYS', n.name + ' role switch ' + prev + ' -> ' + n.endpointName + ' (links kept)');
+  n.ctrlUntil = {};
+  n.sendHello();
+  for (var i = 0; i < ROLE_HELLO_REPEAT_MS.length; i++) {
+    n.engine.schedule(ROLE_HELLO_REPEAT_MS[i], function() { n.ctrlUntil = {}; n.sendHello(); });
+  }
+}
+
+// ─── iOS background suspension: frozen JS + native, neighbours buffer per-link BLE queues ───
+function setSuspended(n, on) {
+  if (n.platform !== 'ios') return false;
+  on = !!on;
+  if (n.suspended === on) return true;
+  n.suspended = on;
+  if (on) {
+    bump(n.engine, 'suspensions');
+    simLog(n, 'WARN', n.name + ' suspended in background (neighbours queue BLE frames)');
+  } else {
+    bump(n.engine, 'wakes');
+    simLog(n, 'SYS', n.name + ' woke up, draining per-link BLE queues');
+    drainHeld(n);
+    n.sendHello();
+  }
+  return true;
+}
+function holdPacket(from, to, fp) {
+  var q = from.bleHold[to.id] || (from.bleHold[to.id] = []);
+  var cap = BLE_TXQ_MAX[from.platform] || 10;
+  while (q.length >= cap) { q.shift(); bump(from.engine, 'bleHoldDrops'); }
+  q.push(fp);
+  bump(from.engine, 'bleHeld');
+  maxStat(from.engine, 'bleHoldMaxDepth', q.length);
+}
+function drainHeld(n) {
+  var env = n.engine, list = env.nodes;
+  for (var i = 0; i < list.length; i++) {
+    var o = list[i], q = o.bleHold[n.id];
+    if (!q || q.length === 0) continue;
+    delete o.bleHold[n.id];
+    if (!getLinkInfo(o, n)) { bump(env, 'bleHoldLost', q.length); continue; }
+    for (var j = 0; j < q.length; j++) env.requeue(q[j], o, n);
+    bump(env, 'bleHoldDrained', q.length);
+  }
+}
+function heldDepth(env) {
+  var total = 0, list = env.nodes;
+  for (var i = 0; i < list.length; i++) for (var k in list[i].bleHold) total += list[i].bleHold[k].length;
+  return total;
+}
+// ════ END SHARED TIER/WAN BLOCK ══════════════════════════════════════════════
+
 // ═══════════════════════════════════════════════════════════════════════════
 //  STATE
 // ═══════════════════════════════════════════════════════════════════════════
@@ -211,6 +887,26 @@ var hoverNodeId = null;
 
 // Global chaos state
 var chaosWan = false, chaosMc = false, chaosBle = false;
+
+// Environment for the shared tier/WAN block (same interface as SimEngine in stress-test.js)
+var scheduled = [];
+var SIM_ENV = {
+  get nodes() { return nodes; },
+  stats: {},
+  channelPins: { Ops: '4321' },   // server-side channel PINs
+  quotaScale: 1,
+  now: function() { return Date.now(); },
+  nextPid: function() { return ++pktCounter; },
+  schedule: function(delayMs, fn) { scheduled.push({ at: Date.now() + delayMs, fn: fn }); },
+  log: function(dir, msg) { addLog(dir, msg); },
+  requeue: function(fp, from, to) {
+    fp.startMs = Date.now();
+    fp.travelMs = TRAVEL_BASE_MS + nodeDist(from, to) * TRAVEL_PER_M;
+    inFlight.push(fp);
+  }
+};
+var CHANNELS = ['CH_1','CH_2','CH_3','CH_4','CH_5','CH_6','CH_7','CH_8','Alpha','Bravo','Ops',''];
+var bridgeTimers = {};
 
 // ═══════════════════════════════════════════════════════════════════════════
 //  SimNode CLASS
@@ -263,22 +959,28 @@ function SimNode(id, name, platform, x, y) {
   this._autoGwActive   = true;   // Auto nodes start promoted to GW when WAN is on
   this._wanWasOff      = false;  // prev-tick wanOff, to detect edges
   this._autoGwDemoteAt = 0;      // simulated ms timestamp to finalise demotion
+  // Tier / WAN quota / proxy / role-switch / suspension state (shared block)
+  this.engine = SIM_ENV;
+  initTierState(this);
 }
 
 SimNode.prototype = {
+  // Only PRO can be a gateway; a gateway without WAN runs as P2P once the role switch lands (a89a520)
   get isGW() {
-    if (this.mode === 'GW') return true;
-    if (this.mode === 'Auto') return !this.wanOff && this._autoGwActive;
-    return false;
+    if (this.tier !== 'PRO') return false;
+    if (this.mode !== 'GW' && this.mode !== 'Auto') return false;
+    return this._autoGwActive;
   },
   get endpointName() {
     return this.isGW ? ('GW:' + this.name) : this.name;
   },
   get activeChannel() {
-    return this.mode === 'Pure Relay' ? '' : this.channel;
+    if (this.mode === 'Pure Relay' || this.tier === 'RELAY') return '';
+    if (this.tier === 'FREE' && this.channel && !isFreeChannel(this.channel) && !this.t2Admitted) return '';
+    return this.channel;
   },
   get micLive() {
-    return (this.pttHeld || this.pttLatched) && this.activeChannel !== '' && !this.bleOff;
+    return (this.pttHeld || this.pttLatched) && this.activeChannel !== '' && !this.bleOff && !this.suspended;
   },
   // Android adaptive PHY: S8 when no channel (pure relay), S2 when on channel
   get codedOption() { return this.activeChannel === '' ? 'S8' : 'S2'; },
@@ -325,7 +1027,7 @@ SimNode.prototype = {
   },
 
   sendHello: function() {
-    if (this.bleOff) return;
+    if (this.bleOff || this.suspended) return;
     var pid = ++pktCounter;
     this.markSeen(pid);
     this.recomputeRoute();
@@ -337,22 +1039,14 @@ SimNode.prototype = {
     if (!this.micLive) return;
     var pid = ++pktCounter;
     this.markSeen(pid);
-    var pkt = this.buildPacket(0x02, MAX_TTL, pid, null);
+    // 20 ms frame at 8 kHz; Android captures at CAPTURE_RATE and resamples down natively
+    var frame = { sr: VOICE_SAMPLE_RATE, n: FRAME_SAMPLES, cap: CAPTURE_RATE[this.platform] || VOICE_SAMPLE_RATE };
+    var pkt = this.buildPacket(0x02, MAX_TTL, pid, frame);
     this.txCount++;
     this.txFlashMs = Date.now();
     addLog('TX', this.name + ' [' + this.activeChannel + '] pid=' + pid);
-    // GW talker: simulate LiveKit WAN delivery so other WAN-connected nodes
-    // on the same channel will suppress the BLE copy (echo suppression)
-    if (this.isGW && !this.wanOff && this.activeChannel) {
-      var txCh = this.activeChannel.toLowerCase();
-      for (var wi = 0; wi < nodes.length; wi++) {
-        var wp = nodes[wi];
-        if (wp === this || wp.wanOff || !wp.isGW) continue;
-        if (wp.activeChannel.toLowerCase() === txCh) {
-          wp.wanDelivered[pid] = true;
-        }
-      }
-    }
+    // In a LiveKit room: audio track to members (BLE copy echo-suppressed), TOPIC_DOWN to wanters
+    wanTalk(this, pkt);
     this.floodPacket(pkt, null);
   },
 
@@ -374,7 +1068,8 @@ SimNode.prototype = {
     var now = Date.now();
     var isVoice = (pkt.type === 0x02);
     this.recomputeRoute();
-    var isUpstream = isVoice && !this.isGW && this.bestParent !== '' && !(pkt.flags & 1);
+    // Downstream (FLAG_GW) and WAN-injected (FLAG_WAN, native mustFlood) frames always flood
+    var isUpstream = isVoice && !this.isGW && this.bestParent !== '' && !(pkt.flags & (FLAG_GW | FLAG_WAN));
     var links = getLinksForNode(this);
 
     var parentNode = null;
@@ -444,31 +1139,27 @@ SimNode.prototype = {
   },
 
   handleIncoming: function(pkt, fromNode) {
-    if (!this.markSeen(pkt.pid)) return;      // duplicate
-
-    // Update peer routing table
-    if (pkt.sender && pkt.sender !== this.endpointName) {
-      var rssi = computeRssi(this, fromNode);
-      var ex = this.peers[pkt.sender] || {};
-      this.peers[pkt.sender] = {
-        gwHops: pkt.gwHops,
-        reportedParent: pkt.type === 0x01 ? (pkt.body || '') : (ex.reportedParent || ''),
-        rssi: rssi,
-        ts: Date.now()
-      };
-      this.recomputeRoute();
+    if (!this.markSeen(pkt.pid)) {
+      // Duplicate. A voice frame already heard through LiveKit is the WAN echo of this BLE copy.
+      if (pkt.type === 0x02 && this.wanDelivered[pkt.pid]) {
+        this.rxEchoCount++;
+        delete this.wanDelivered[pkt.pid];
+        bump(SIM_ENV, 'echoSuppressed');
+      }
+      return;
     }
 
+    // Update peer routing table (skips self incl. previous name, and WAN-injected talkers)
+    if (notePeer(this, pkt, computeRssi(this, fromNode), Date.now())) this.recomputeRoute();
+
     // Receive voice — distinguish channel match vs echo suppression vs mismatch
-    if (pkt.type === 0x02 && pkt.sender !== this.endpointName && pkt.ch) {
+    if (pkt.type === 0x02 && !isSelf(this, pkt.sender) && pkt.ch) {
       if (this.activeChannel !== '' && pkt.ch.toLowerCase() === this.activeChannel.toLowerCase()) {
-        if (this.wanDelivered[pkt.pid]) {
-          // Already delivered via LiveKit WAN — suppress BLE duplicate to avoid double-play
-          this.rxEchoCount++;
-          delete this.wanDelivered[pkt.pid];
+        var echoBefore = this.rxEchoCount;
+        playVoice(this, pkt, false);
+        if (this.rxEchoCount > echoBefore) {
           addLog('RX?', this.name + ' echo-suppressed [' + pkt.ch + '] from ' + pkt.sender + ' (WAN dup)');
         } else {
-          this.rxCount++;
           this.rxFlashMs = Date.now();
           addLog('RX♪', this.name + ' played [' + pkt.ch + '] from ' + pkt.sender);
         }
@@ -477,6 +1168,12 @@ SimNode.prototype = {
         this.rxIgnFlashMs = Date.now();
         addLog('RX?', this.name + ' ignored [' + pkt.ch + '] (on ' + this.activeChannel + ')');
       }
+      wanTapMesh(this, pkt);
+    }
+
+    // Tier / WAN-sharing control messages (STATUS, PROXY_WAN_*)
+    if (pkt.type === 0x03 && pkt.body && pkt.body.type && pkt.body.type !== 'AUTH_REQ' && pkt.body.type !== 'AUTH_RES') {
+      onControl(this, pkt.body, pkt.sender);
     }
 
     // BLE Gateway Auth Proxy: 0x03 AUTH_REQ / AUTH_RES
@@ -543,8 +1240,9 @@ function getLinkInfo(a, b) {
 
   if (!isAndA && !isAndB) {
     // iOS ↔ iOS
-    // MC (~200m) if both foreground and WiFi/AWDL not disabled
-    var mcOk = !a.locked && !a.mcOff && !b.locked && !b.mcOff && !a.bleOff && !b.bleOff;
+    // MC (~200m) if both foreground and WiFi/AWDL not disabled (a suspended app is never foreground)
+    var mcOk = !a.locked && !a.mcOff && !b.locked && !b.mcOff && !a.bleOff && !b.bleOff &&
+               !a.suspended && !b.suspended;
     if (mcOk && dist <= RANGE['MC']) return { transport: 'MC' };
     // BLE 1M fallback (~100m) when locked or WiFi disabled
     if (!a.bleOff && !b.bleOff && dist <= RANGE['1M']) return { transport: '1M' };
@@ -597,6 +1295,26 @@ function getNodeById(id) {
 function simTick() {
   var now = Date.now();
 
+  // GW <-> P2P role switches (Auto and GW modes; a gateway without WAN runs as P2P)
+  for (var ri = 0; ri < nodes.length; ri++) roleTick(nodes[ri], now);
+
+  // Timers (proxy connects, repeated hellos, LiveKit latency)
+  if (scheduled.length) {
+    var due = scheduled.filter(function(s) { return s.at <= now; });
+    if (due.length) {
+      scheduled = scheduled.filter(function(s) { return s.at > now; });
+      due.sort(function(a, b) { return a.at - b.at; });
+      for (var si = 0; si < due.length; si++) due[si].fn();
+    }
+  }
+
+  // JS bridge tick per node every BRIDGE_TICK_MS (STATUS, quota, T2-via-T1 proxy)
+  for (var bi = 0; bi < nodes.length; bi++) {
+    var bn = nodes[bi];
+    if (bridgeTimers[bn.id] === undefined) bridgeTimers[bn.id] = now - ((bn.id * 137) % BRIDGE_TICK_MS);
+    if (now - bridgeTimers[bn.id] >= BRIDGE_TICK_MS) { bridgeTimers[bn.id] = now; bridgeTick(bn); }
+  }
+
   // Hello timer per node (every 2.5 s)
   for (var i = 0; i < nodes.length; i++) {
     var n = nodes[i];
@@ -638,8 +1356,11 @@ function simTick() {
     // Check link still valid (kill-switch may have fired)
     if (!getLinkInfo(fromNode, toNode)) continue;
 
+    // A suspended iOS peer leaves the frame in our per-link BLE queue until it wakes
+    if (toNode.suspended) { holdPacket(fromNode, toNode, fp); continue; }
     toNode.handleIncoming(fp.pkt, fromNode);
   }
+  // (packets queued by handleIncoming during the loop are visited too and kept in stillInFlight)
   inFlight = stillInFlight;
 
   // Prune very stale peers, ctrl throttle, wanDelivered, and pending auth entries
@@ -662,29 +1383,7 @@ function simTick() {
     }
   }
 
-  // Auto-mode dynamic GW promotion / demotion (1500 + 450 ms failover delay)
-  for (var ag = 0; ag < nodes.length; ag++) {
-    var an = nodes[ag];
-    if (an.mode !== 'Auto') { an._wanWasOff = an.wanOff; continue; }
-    if (an.wanOff && !an._wanWasOff) {
-      // WAN just cut — start demotion countdown
-      an._autoGwDemoteAt = now + 1950;
-    }
-    if (!an.wanOff && an._wanWasOff) {
-      // WAN just restored — immediately re-promote
-      an._autoGwActive = true;
-      an._autoGwDemoteAt = 0;
-      an.recomputeRoute();
-    }
-    if (an._autoGwDemoteAt > 0 && now >= an._autoGwDemoteAt) {
-      // Demotion delay elapsed — become a regular P2P node
-      an._autoGwActive = false;
-      an._autoGwDemoteAt = 0;
-      an.recomputeRoute();
-    }
-    an._wanWasOff = an.wanOff;
-  }
-
+  // (GW <-> P2P role switches run in roleTick at the top of simTick)
   domDirty = true;
 }
 
@@ -790,6 +1489,12 @@ function drawLink(link) {
     ctx.fillStyle = (qA >= 7 || qB >= 7) ? '#ef4444' : '#fbbf24';
     ctx.font = '10px monospace'; ctx.textAlign = 'center';
     ctx.fillText('Q' + Math.max(qA, qB), mx, my - 6);
+  }
+  // Frames held for a suspended iOS peer (per-link BLE tx queue)
+  var hA = (a.bleHold[b.id] || []).length, hB = (b.bleHold[a.id] || []).length;
+  if (hA > 0 || hB > 0) {
+    ctx.fillStyle = '#c084fc'; ctx.font = 'bold 10px monospace'; ctx.textAlign = 'center';
+    ctx.fillText('H' + Math.max(hA, hB), mx, my - 18);
   }
 
   // Transport type label
@@ -904,9 +1609,19 @@ function drawNode(node) {
     ctx.fillText('\\uD83D\\uDD12', sp.x - r + 7, sp.y - r + 7);
   }
 
-  // Platform emoji
+  // Platform emoji (dimmed with a sleep mark while suspended)
   ctx.font = '14px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.globalAlpha = node.suspended ? 0.35 : 1;
   ctx.fillText(node.platform === 'ios' ? '\\uD83D\\uDCF1' : '\\uD83E\\uDD16', sp.x, sp.y);
+  ctx.globalAlpha = 1;
+  if (node.suspended) { ctx.font = '12px sans-serif'; ctx.fillText('💤', sp.x + r - 2, sp.y + r - 6); }
+
+  // Tier badge (P = PRO/T2, F = FREE/T1 with quota, R = RELAY/T0)
+  var tierCol = node.tier === 'PRO' ? '#f59e0b' : node.tier === 'FREE' ? '#3b82f6' : '#64748b';
+  ctx.beginPath(); ctx.arc(sp.x - r + 4, sp.y + r - 4, 7, 0, Math.PI * 2);
+  ctx.fillStyle = '#0f172a'; ctx.fill(); ctx.strokeStyle = tierCol; ctx.lineWidth = 1.5; ctx.stroke();
+  ctx.font = 'bold 9px monospace'; ctx.fillStyle = tierCol;
+  ctx.fillText(node.tier[0], sp.x - r + 4, sp.y + r - 3);
 
   // Name + mode labels
   ctx.font = 'bold 11px sans-serif'; ctx.fillStyle = '#fff';
@@ -915,6 +1630,7 @@ function drawNode(node) {
 
   ctx.font = '10px monospace'; ctx.fillStyle = '#94a3b8';
   var modeLabel = node.mode + (node.activeChannel ? ' ' + node.activeChannel : '');
+  if (node.tier === 'FREE') modeLabel += ' ' + node.wanQuotaMinutes.toFixed(1) + 'm';
   ctx.fillText(modeLabel, sp.x, sp.y + r + 15);
 
   // GwHops indicator
@@ -959,6 +1675,22 @@ function renderCanvas() {
     if (nodes[g].isGW) drawGwCloud(nodes[g]);
   }
 
+  // T2-via-T1 proxies: dashed cyan carrier → carried PRO user, plus carrier → cloud
+  for (var pc = 0; pc < nodes.length; pc++) {
+    var car = nodes[pc];
+    for (var pk in car.proxies) {
+      var px = car.proxies[pk], t2n = findNodeByName(SIM_ENV, px.t2);
+      if (!t2n) continue;
+      var ps1 = worldToScreen(car.x, car.y), ps2 = worldToScreen(t2n.x, t2n.y);
+      ctx.strokeStyle = px.live ? '#22d3ee' : '#22d3ee55'; ctx.lineWidth = 2; ctx.setLineDash([3, 4]);
+      ctx.beginPath(); ctx.moveTo(ps1.x, ps1.y); ctx.lineTo(ps2.x, ps2.y); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.font = '10px monospace'; ctx.fillStyle = '#22d3ee'; ctx.textAlign = 'center';
+      ctx.fillText('proxy ' + px.channel + (px.live ? '' : '…'), (ps1.x + ps2.x) / 2, (ps1.y + ps2.y) / 2 + 16);
+      if (px.live && !car.wanOff) drawGwCloud(car);
+    }
+  }
+
   for (var f = 0; f < inFlight.length; f++) drawPacketDot(inFlight[f]);
 
   for (var n = 0; n < nodes.length; n++) drawNode(nodes[n]);
@@ -991,9 +1723,16 @@ function buildNodeRow(n) {
   var modeOpts = modes.map(function(m) {
     return '<option' + (n.mode === m ? ' selected' : '') + '>' + m + '</option>';
   }).join('');
-  var chOpts = ['CH_1','CH_2','CH_3','CH_4','CH_5','CH_6','CH_7','CH_8',''].map(function(c) {
+  var chOpts = CHANNELS.map(function(c) {
     return '<option value="' + c + '"' + (n.channel === c ? ' selected' : '') + '>' + (c || '\\u2014') + '</option>';
   }).join('');
+  var tierOpts = ['PRO','FREE','RELAY'].map(function(t) {
+    return '<option' + (n.tier === t ? ' selected' : '') + '>' + t + '</option>';
+  }).join('');
+  var quota = n.tier === 'FREE'
+    ? '<span style="color:' + (n.wanQuotaMinutes > 0 ? (n.t2Admitted ? '#f59e0b' : '#93c5fd') : '#ef4444') + '">'
+      + n.wanQuotaMinutes.toFixed(1) + 'm' + (n.t2Admitted ? ' ⏱' : '') + '</span>'
+    : '<span style="color:#475569">' + (n.tier === 'PRO' ? '∞' : '—') + '</span>';
 
   var hops = n.gwHops < 255 ? n.gwHops : '\\u221E';
   var parent = n.bestParent || '\\u2014';
@@ -1001,14 +1740,17 @@ function buildNodeRow(n) {
 
   return '<td class="node-name-td"><span class="plat-icon">' + icon + '</span>' + escHtml(n.name) + '</td>'
     + '<td><select data-nid="' + n.id + '" data-prop="mode">' + modeOpts + '</select></td>'
+    + '<td><select data-nid="' + n.id + '" data-prop="tier">' + tierOpts + '</select></td>'
+    + '<td class="stat-td">' + quota + '</td>'
     + '<td><select data-nid="' + n.id + '" data-prop="ch">' + chOpts + '</select></td>'
     + '<td><button class="ns-btn' + (n.locked ? ' off' : '') + '" data-nid="' + n.id + '" data-act="locked">' + (n.locked ? '\\uD83D\\uDD12 ON' : '\\uD83D\\uDD13') + '</button></td>'
+    + '<td>' + (n.platform === 'ios' ? '<button class="ns-btn' + (n.suspended ? ' off' : '') + '" data-nid="' + n.id + '" data-act="suspend">' + (n.suspended ? '💤 ON' : '💤') + '</button>' : '') + '</td>'
     + '<td><button class="ns-btn' + (n.wanOff ? ' off' : '') + '" data-nid="' + n.id + '" data-act="wan">\\uD83C\\uDF10' + (n.wanOff ? '\\u2717' : '') + '</button></td>'
     + '<td><button class="ns-btn' + (n.mcOff ? ' off' : '') + '" data-nid="' + n.id + '" data-act="mc">\\uD83D\\uDCF6' + (n.mcOff ? '\\u2717' : '') + '</button></td>'
     + '<td><button class="ns-btn' + (n.bleOff ? ' off' : '') + '" data-nid="' + n.id + '" data-act="ble">\\uD83D\\uDD35' + (n.bleOff ? '\\u2717' : '') + '</button></td>'
     + '<td><button class="ns-btn' + (n.pttHeld ? ' ptt-active' : '') + '" data-nid="' + n.id + '" data-act="ptt">\\uD83D\\uDCE7 PTT</button></td>'
     + '<td><button class="ns-btn' + (n.pttLatched ? ' latch-active' : '') + '" data-nid="' + n.id + '" data-act="latch">\\uD83D\\uDD01' + (n.pttLatched ? ' ON' : '') + '</button></td>'
-    + '<td class="stat-td"><span class="s-tx">TX:' + n.txCount + '</span> <span class="s-rx">RX\\u266a:' + n.rxCount + '</span> <span style="color:#fbbf24">RX?:' + n.rxIgnCount + '</span> <span style="color:#8b5cf6">Echo:' + n.rxEchoCount + '</span> <span class="s-rel">\\u21A9' + n.relCount + '</span> <span class="s-drp">\\u2717' + n.drpCount + '</span> <span style="color:#a3e635">' + (n.authState !== 'none' ? '\\uD83D\\uDD11' + n.authState : '') + '</span></td>'
+    + '<td class="stat-td"><span class="s-tx">TX:' + n.txCount + '</span> <span class="s-rx">RX\\u266a:' + n.rxCount + (n.rxWanCount ? '(' + n.rxWanCount + ' WAN)' : '') + '</span> <span style="color:#fbbf24">RX?:' + n.rxIgnCount + '</span> <span style="color:#8b5cf6">Echo:' + n.rxEchoCount + '</span> <span class="s-rel">\\u21A9' + n.relCount + '</span> <span class="s-drp">\\u2717' + n.drpCount + '</span> <span style="color:#a3e635">' + (n.authState !== 'none' ? '\\uD83D\\uDD11' + n.authState : '') + '</span></td>'
     + '<td class="stat-td" style="color:#fbbf24">' + hops + '|<span style="color:#94a3b8">' + escHtml(parent.slice(0, 12)) + '</span></td>';
 }
 
@@ -1028,7 +1770,8 @@ function attachRowHandlers() {
       if (!n) return;
       var prop = this.getAttribute('data-prop');
       if (prop === 'mode') n.mode = this.value;
-      else if (prop === 'ch') n.channel = this.value;
+      else if (prop === 'ch') setNodeChannel(n, this.value);   // FREE: PRO channels only if heard over BLE + quota
+      else if (prop === 'tier') setNodeTier(n, this.value);
       domDirty = true;
     });
     sel.addEventListener('click', function(e) { e.stopPropagation(); });
@@ -1054,6 +1797,7 @@ function attachRowHandlers() {
         if (a === 'mc')     n.mcOff     = !n.mcOff;
         if (a === 'ble')    n.bleOff    = !n.bleOff;
         if (a === 'locked') n.locked    = !n.locked;
+        if (a === 'suspend') setSuspended(n, !n.suspended);
         if (a === 'latch') { n.pttLatched = !n.pttLatched; }
         domDirty = true;
       });
@@ -1089,6 +1833,34 @@ function updateSidebar() {
   sbLocked.textContent = n.locked ? 'ON' : 'OFF';
   sbLocked.className = 'kill-btn' + (n.locked ? ' off' : '');
   document.getElementById('sb-locked-row').style.display = n.platform === 'ios' ? '' : 'none';
+  document.getElementById('sb-suspend-row').style.display = n.platform === 'ios' ? '' : 'none';
+  var sbSusp = document.getElementById('sb-suspend');
+  sbSusp.textContent = n.suspended ? 'ON' : 'OFF';
+  sbSusp.className = 'kill-btn' + (n.suspended ? ' off' : '');
+  var tierSel = document.getElementById('sb-tier');
+  if (document.activeElement !== tierSel) tierSel.value = n.tier;
+  document.getElementById('sb-quota-row').style.display = n.tier === 'FREE' ? '' : 'none';
+  var qIn = document.getElementById('sb-quota');
+  if (document.activeElement !== qIn && n.tier === 'FREE') qIn.value = n.wanQuotaMinutes.toFixed(1);
+  var pinIn = document.getElementById('sb-pin');
+  if (document.activeElement !== pinIn) pinIn.value = lookupCi(n.pins, n.channel);
+  // WAN bridge / role state
+  var roleTxt = n.isGW ? (hasWan(n) ? 'GW (WAN)' : 'GW → P2P pending') : (n.mode === 'GW' || n.mode === 'Auto') && n.tier === 'PRO' ? 'P2P (gateway waiting)' : 'P2P';
+  document.getElementById('sb-role').textContent = roleTxt + (n.roleSwitches ? ' · ' + n.roleSwitches + ' switches' : '');
+  var lk = n.activeChannel && inLiveKit(n, n.activeChannel) ? n.activeChannel : '';
+  var lkWhy = !lk && n.activeChannel ? (!hasWan(n) ? 'no WAN' : !pinOk(n, n.activeChannel) ? 'wrong PIN' : n.tier === 'PRO' && !n.isGW ? 'P2P (offline)' : 'not allowed') : '';
+  document.getElementById('sb-lk').textContent = lk ? ('in ' + lk + (bridgesChannel(n, lk) ? ' · bridging BLE' : '')) : (lkWhy || '\\u2014');
+  var proxyTxt = '\\u2014';
+  if (n.request) proxyTxt = (n.request.on ? 'via ' : 'asking ') + n.request.carrier + ' (' + n.request.channel + ')';
+  var carried = Object.keys(n.proxies).map(function(k) { var p = n.proxies[k]; return p.t2 + '@' + p.channel + (p.live ? '' : '…'); });
+  if (carried.length) proxyTxt = 'carrying ' + carried.join(', ') + ' (unmetered)';
+  document.getElementById('sb-proxy').textContent = proxyTxt;
+  document.getElementById('sb-status').textContent = Object.keys(n.statuses).map(function(k) { var s = n.statuses[k]; return s.name + ':' + s.tier[0].toUpperCase() + (s.wan ? '+W' : ''); }).join(' ') || '0';
+  document.getElementById('sb-rxwan').textContent = n.rxWanCount;
+  var held = 0;
+  for (var hk in n.bleHold) held += n.bleHold[hk].length;
+  for (var oi = 0; oi < nodes.length; oi++) { var hq = nodes[oi].bleHold[n.id]; if (hq) held += hq.length; }
+  document.getElementById('sb-held').textContent = held;
   setKillBtn('sb-wan', n.wanOff);
   setKillBtn('sb-mc',  n.mcOff);
   setKillBtn('sb-ble', n.bleOff);
@@ -1123,42 +1895,44 @@ function setKillBtn(id, isOff) {
 // ═══════════════════════════════════════════════════════════════════════════
 //  CHANNEL PARTICIPANT COUNT (case-insensitive dedup, WAN + P2P peers)
 // ═══════════════════════════════════════════════════════════════════════════
+// WAN = LiveKit room identities (proxy-<user> shown as the user); Mesh = devices tuned to the channel
+// that are not in the room; total = participants.ts mergeParticipants (GW:/P2P:/proxy- folded).
+// "you" = the selected node's own deduplicated list (raw = entries before folding).
 function renderChannelCounts() {
   var el = document.getElementById('sb-ch-counts');
   if (!el) return;
-  // Build per-channel participant sets (dedup by lowercase name)
   var chMap = {};
   for (var i = 0; i < nodes.length; i++) {
-    var n = nodes[i];
-    var ch = n.activeChannel;
-    if (!ch) continue;
-    var key = ch.toLowerCase();
-    if (!chMap[key]) chMap[key] = { name: ch, wan: {}, p2p: {} };
-    var nameKey = n.name.toLowerCase();
-    if (n.isGW && !n.wanOff) {
-      chMap[key].wan[nameKey] = n.name;
-    } else {
-      chMap[key].p2p[nameKey] = n.name;
-    }
+    var ch = nodes[i].activeChannel;
+    if (ch && !chMap[ch.toLowerCase()]) chMap[ch.toLowerCase()] = ch;
   }
   var keys = Object.keys(chMap).sort();
   if (keys.length === 0) {
     el.innerHTML = '<span style="color:#475569">No active channels</span>';
     return;
   }
+  var sel = getNodeById(selectedId);
   var html = '';
   for (var k = 0; k < keys.length; k++) {
-    var entry = chMap[keys[k]];
-    var wanCnt = Object.keys(entry.wan).length;
-    var p2pCnt = Object.keys(entry.p2p).length;
-    var total = Object.keys(Object.assign({}, entry.wan, entry.p2p)).length;
+    var chName = chMap[keys[k]];
+    var room = roomIdentities(SIM_ENV, chName).map(displayIdentity);
+    var mesh = [];
+    for (var j = 0; j < nodes.length; j++) if (sameChannel(nodes[j].activeChannel, chName)) mesh.push(nodes[j].name);
+    var total = mergeNames([room, mesh]);
+    var meshOnly = total.length - mergeNames([room]).length;
+    var mine = '';
+    if (sel && sameChannel(sel.activeChannel, chName)) {
+      var v = channelView(sel, chName);
+      mine = ' <span style="color:#a3e635" title="' + escHtml(v.names.join(', ')) + '">you:' + v.names.length + (v.raw !== v.names.length ? '(raw ' + v.raw + ')' : '') + '</span>';
+    }
+    var pin = channelPin(SIM_ENV, chName);
     html += '<div style="display:flex;justify-content:space-between;align-items:center;'
       + 'padding:3px 4px;border-bottom:1px solid #1e293b;border-radius:2px;margin-bottom:2px">'
-      + '<span style="color:#e2e8f0">' + escHtml(entry.name) + '</span>'
+      + '<span style="color:#e2e8f0">' + escHtml(chName) + (pin ? ' 🔐' : '') + (isFreeChannel(chName) ? ' <span style="color:#93c5fd;font-size:9px">FREE</span>' : '') + '</span>'
       + '<span style="font-size:10px">'
-      + '<span style="color:#22c55e">WAN:' + wanCnt + '</span>'
-      + ' <span style="color:#06b6d4">P2P:' + p2pCnt + '</span>'
-      + ' <b style="color:#fbbf24">=' + total + '</b>'
+      + '<span style="color:#22c55e" title="' + escHtml(room.join(', ')) + '">WAN:' + room.length + '</span>'
+      + ' <span style="color:#06b6d4">Mesh:' + meshOnly + '</span>'
+      + ' <b style="color:#fbbf24">=' + total.length + '</b>' + mine
       + '</span></div>';
   }
   el.innerHTML = html;
@@ -1257,7 +2031,35 @@ sbBindChange('sb-mode', function() {
   var n = getNodeById(selectedId); if (n) { n.mode = this.value; domDirty = true; }
 });
 sbBindChange('sb-ch', function() {
-  var n = getNodeById(selectedId); if (n) { n.channel = this.value; domDirty = true; }
+  var n = getNodeById(selectedId);
+  if (!n) return;
+  var r = setNodeChannel(n, this.value);   // FREE: PRO channel only if heard over BLE and quota left
+  if (!r.ok) this.value = n.channel;
+  domDirty = true;
+});
+sbBindChange('sb-tier', function() {
+  var n = getNodeById(selectedId); if (n) { setNodeTier(n, this.value); domDirty = true; }
+});
+sbBindChange('sb-quota', function() {
+  var n = getNodeById(selectedId);
+  if (!n || n.tier !== 'FREE') return;
+  var v = parseFloat(this.value);
+  if (!isNaN(v)) { n.wanQuotaMinutes = Math.max(0, Math.min(FREE_WAN_MINUTES, v)); n.quotaAt = Date.now(); }
+  domDirty = true;
+});
+sbBind('sb-quota-reset', function() {
+  var n = getNodeById(selectedId);
+  if (n && n.tier === 'FREE') { n.wanQuotaMinutes = FREE_WAN_MINUTES; n.quotaAt = Date.now(); addLog('SYS', n.name + ' quota reset to 30 min (new UTC day)'); domDirty = true; }
+});
+sbBindChange('sb-pin', function() {
+  var n = getNodeById(selectedId);
+  if (!n || !n.channel) return;
+  for (var k in n.pins) if (normName(k) === normName(n.channel)) delete n.pins[k];
+  if (this.value.trim()) n.pins[n.channel] = this.value.trim();
+  domDirty = true;
+});
+sbBind('sb-suspend', function() {
+  var n = getNodeById(selectedId); if (n) { setSuspended(n, !n.suspended); domDirty = true; }
 });
 sbBind('sb-locked', function() {
   var n = getNodeById(selectedId); if (n) { n.locked = !n.locked; domDirty = true; }
@@ -1289,7 +2091,8 @@ sbBind('sb-delete', function() {
   if (!confirm('Delete this node?')) return;
   nodes = nodes.filter(function(n) { return n.id !== selectedId; });
   inFlight = inFlight.filter(function(fp) { return fp.fromId !== selectedId && fp.toId !== selectedId; });
-  delete helloTimers[selectedId]; delete voiceTimers[selectedId];
+  for (var di = 0; di < nodes.length; di++) delete nodes[di].bleHold[selectedId];
+  delete helloTimers[selectedId]; delete voiceTimers[selectedId]; delete bridgeTimers[selectedId];
   selectedId = null; domDirty = true;
 });
 
@@ -1308,11 +2111,17 @@ sbBind('sb-auth-req', function() {
 //  TOOLBAR HANDLERS
 // ═══════════════════════════════════════════════════════════════════════════
 document.getElementById('btn-hybrid').addEventListener('click', loadHybridScenario);
+document.getElementById('btn-tiers').addEventListener('click', loadTierScenario);
+document.getElementById('quota-clock').addEventListener('change', function() {
+  SIM_ENV.quotaScale = parseFloat(this.value) || 1;
+  addLog('SYS', 'FREE quota clock ' + SIM_ENV.quotaScale + 'x');
+});
 document.getElementById('btn-fit').addEventListener('click', function() { fitView(); });
 document.getElementById('btn-reset-stats').addEventListener('click', function() {
   for (var i = 0; i < nodes.length; i++) {
-    var n = nodes[i]; n.txCount = n.rxCount = n.rxIgnCount = n.relCount = n.drpCount = 0;
+    var n = nodes[i]; n.txCount = n.rxCount = n.rxIgnCount = n.relCount = n.drpCount = n.rxWanCount = n.rxEchoCount = 0;
   }
+  SIM_ENV.stats = {};
   domDirty = true;
 });
 
@@ -1348,13 +2157,46 @@ document.getElementById('btn-restore').addEventListener('click', function() {
 // ═══════════════════════════════════════════════════════════════════════════
 //  HYBRID SCENARIO PRESET
 // ═══════════════════════════════════════════════════════════════════════════
-function loadHybridScenario() {
-  nodes = []; inFlight = []; helloTimers = {}; voiceTimers = {};
+function resetWorld() {
+  nodes = []; inFlight = []; helloTimers = {}; voiceTimers = {}; bridgeTimers = {}; scheduled = [];
+  SIM_ENV.stats = {};
   pktCounter = 0; nodeIdCounter = 1; selectedId = null;
   chaosWan = chaosMc = chaosBle = false;
   ['btn-kill-wan','btn-kill-mc','btn-kill-ble'].forEach(function(id) {
     var el = document.getElementById(id); if (el) el.classList.remove('active');
   });
+}
+
+// Tier preset (mirrors stress-test scenarios 9 and 12):
+//   Ops cluster: PRO Pro-GW (Auto, WAN) + Pro-Lis; FREE Free-T1 on Alpha → select it and switch to Ops (quota burns)
+//   Offline PRO P-NoWAN on Ops is carried by FREE T1-Carrier's WAN (T2-via-T1, unmetered) to remote HQ-Ops
+function loadTierScenario() {
+  resetWorld();
+  function mk(name, plat, x, y, mode, ch) {
+    var n = new SimNode(nodeIdCounter++, name, plat, x, y);
+    n.mode = mode; n.channel = ch; return n;
+  }
+  var proGw = mk('Pro-GW', 'android', 60, 120, 'Auto', 'Ops'); proGw.pins.Ops = '4321';
+  var proLis = mk('Pro-Lis', 'ios', 110, 170, 'P2P', 'Ops');
+  var free = mk('Free-T1', 'android', 130, 90, 'P2P', 'Alpha'); setNodeTier(free, 'FREE'); free.pins.Ops = '4321';
+  var freeLis = mk('Free-Lis', 'ios', 90, 40, 'P2P', 'Alpha'); setNodeTier(freeLis, 'FREE');
+  var carrier = mk('T1-Carrier', 'android', 520, 150, 'P2P', 'Alpha'); setNodeTier(carrier, 'FREE');
+  var proNo = mk('P-NoWAN', 'ios', 470, 190, 'P2P', 'Ops'); proNo.wanOff = true; proNo.pins.Ops = '4321';
+  var hq = mk('HQ-Ops', 'android', 1300, 150, 'GW', 'Ops'); hq.pins.Ops = '4321';
+  nodes.push(proGw, proLis, free, freeLis, carrier, proNo, hq);
+  free.pttLatched = true; proNo.pttLatched = true; hq.pttLatched = true;
+  var now = Date.now();
+  for (var i = 0; i < nodes.length; i++) helloTimers[nodes[i].id] = now - i * 400;
+  SIM_ENV.quotaScale = 60;
+  var qc = document.getElementById('quota-clock'); if (qc) qc.value = '60';
+  selectedId = free.id;
+  domDirty = true;
+  setTimeout(fitView, 50);
+  addLog('SYS', 'Tier Scenario: select Free-T1 and switch its channel to Ops once Pro-GW STATUS is heard (quota clock 60x = 30 min in 30 s). P-NoWAN reaches HQ-Ops through T1-Carrier (unmetered).');
+}
+
+function loadHybridScenario() {
+  resetWorld();
 
   function mk(name, plat, x, y, mode, ch) {
     var n = new SimNode(nodeIdCounter++, name, plat, x, y);

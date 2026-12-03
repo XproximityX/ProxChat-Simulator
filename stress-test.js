@@ -20,6 +20,653 @@ const TRAVEL_PER_M   = 0.08;
 const AUTO_DEMOTE_MS = 1950;   // 1500 + 450 ms failover delay
 const STEP_MS        = 20;     // simulation tick (matches VOICE_MS)
 
+// ════ BEGIN SHARED TIER/WAN BLOCK ════════════════════════════════════════════
+// Identical in server.js and stress-test.js (synced by tools: keep free of backticks, dollar-brace and backslashes).
+// Mirrors Client 0e37197 + a89a520:
+//   src/types/session.ts        RELAY / FREE / PRO tiers, Alpha+Bravo, 30-minute daily WAN quota
+//   src/mesh/WanBridge.ts       STATUS, PRO gateway WAN sharing, T2-via-T1 proxy (PROXY_WAN_REQ/RES/PING/END)
+//   src/utils/participants.ts   case-insensitive participant merge that folds GW:/P2P:/proxy- names
+//   src/mesh/useMeshRelay.ts    a gateway without WAN runs as P2P; Android GW->P2P skips the 450 ms debounce
+//   MeshNearbyModule.kt/.swift  in-place role switch (previousName, repeated hellos), per-link BLE tx queues
+// Simulator rules for FREE (T1): Alpha/Bravo free of charge; a PRO (T2) channel heard over BLE (STATUS) can be joined
+// while the daily quota lasts; at 0 the node falls back to its Alpha/Bravo channel and keeps WAN + BLE.
+// A PRO without WAN carried by a FREE/PRO device (T2-via-T1) is never billed to either side.
+var FREE_CHANNELS = ['Alpha', 'Bravo'];
+var FREE_WAN_MINUTES = 30;          // FREE_WAN_SEC = 1800 per UTC day
+var STATUS_MS = 6000;
+var STATUS_TTL_MS = 20000;          // WanBridge PEER_TTL_MS
+var BRIDGE_TICK_MS = 1000;          // useWanBridge setInterval
+var ASK_RETRY_MS = 3000;
+var ASK_TRIES = 4;
+var PING_MS = 12000;
+var PROXY_SILENCE_MS = 40000;
+var AVOID_MS = 60000;
+var AVOID_SILENT_MS = 15000;
+var AUTH_BLOCK_MS = 15000;
+var MAX_PROXIES = 3;
+var PROXY_CONNECT_MS = 400;         // POST /proxy-token + LiveKit connect
+var WAN_LATENCY_MS = 40;            // LiveKit one-way (audio track or data packet)
+var MAX_QUOTA_STEP_MS = 30000;      // useWanQuota MAX_STEP_SEC
+var GW_DEMOTE_MS = { android: 1200, ios: 1950 };  // Android: NET_LOST_MS then immediate start(); iOS: probe + 450 ms
+var GW_PROMOTE_MS = 450;            // useMeshRelay restart debounce
+var ROLE_HELLO_REPEAT_MS = [200, 700];
+var BLE_TXQ_MAX = { ios: 12, android: 10 };       // Swift txQueues cap / Kotlin LINK_Q_MAX
+var VOICE_SAMPLE_RATE = 8000;
+var FRAME_SAMPLES = 160;            // 20 ms at 8 kHz
+var CAPTURE_RATE = { ios: 8000, android: 16000 };  // Android resamples its capture down to SAMPLE_RATE
+var WIRE_MAX_CHARS = 24;
+var FLAG_GW = 1;                    // packet header flags (MeshNearbyModule.kt)
+var FLAG_WAN = 2;                   // frame injected from LiveKit: always flooded, never a radio neighbour
+
+function normName(s) { return String(s == null ? '' : s).trim().toLowerCase(); }
+function bareName(s) { return String(s == null ? '' : s).replace(/^(GW|P2P):/, ''); }
+function displayIdentity(id) { return String(id == null ? '' : id).replace(/^proxy-/i, ''); }
+function isFreeChannel(ch) {
+  var n = normName(ch);
+  for (var i = 0; i < FREE_CHANNELS.length; i++) if (FREE_CHANNELS[i].toLowerCase() === n) return true;
+  return false;
+}
+function sameChannel(a, b) { return !!a && !!b && normName(a) === normName(b); }
+function matchesWire(raw, value, full) {
+  return normName(value) === normName(full) ||
+    (String(raw).length >= WIRE_MAX_CHARS && normName(full).indexOf(normName(value)) === 0);
+}
+function mergeNames(lists) {
+  var out = {}, order = [];
+  for (var i = 0; i < lists.length; i++) {
+    for (var j = 0; j < lists[i].length; j++) {
+      var raw = String(lists[i][j]), key = normName(raw);
+      if (key && !Object.prototype.hasOwnProperty.call(out, key)) { out[key] = raw.trim(); order.push(key); }
+    }
+  }
+  return order.map(function(k) { return out[k]; });
+}
+// participants.ts mergeParticipants: LiveKit + server roster + mesh peers tuned to the channel
+function mergeParticipants(channel, liveKit, server, peers) {
+  var known = mergeNames([liveKit, server]);
+  var extra = [];
+  for (var i = 0; i < peers.length; i++) {
+    var p = peers[i];
+    if (!p.channel || !matchesWire(p.channel, p.channel, channel)) continue;
+    var bare = bareName(p.name), dup = false;
+    for (var k = 0; k < known.length; k++) if (matchesWire(p.name, bare, known[k])) { dup = true; break; }
+    if (!dup) extra.push(bare);
+  }
+  return mergeNames([known, extra]);
+}
+
+// ─── environment helpers (node.engine supplies now/nodes/nextPid/schedule/log/stats) ───
+function envNow(n) { return n.engine.now(); }
+function bump(env, key, d) { env.stats[key] = (env.stats[key] || 0) + (d == null ? 1 : d); }
+function maxStat(env, key, v) { if (!(env.stats[key] >= v)) env.stats[key] = v; }
+function simLog(n, dir, msg) { if (n.engine && n.engine.log) n.engine.log(dir, msg); }
+function findNodeByName(env, name) {
+  var k = normName(bareName(name)), list = env.nodes;
+  for (var i = 0; i < list.length; i++) if (normName(list[i].name) === k) return list[i];
+  return null;
+}
+function isSelf(n, sender) { return sender === n.endpointName || (!!n.previousName && sender === n.previousName); }
+function aliasOf(sender) { return sender.indexOf('GW:') === 0 ? sender.slice(3) : 'GW:' + sender; }
+// handlePacket peer-table update. The talker of a WAN frame is not a radio neighbour, and the same user
+// after a GW<->P2P switch replaces its old entry instead of counting twice. Returns true if updated.
+function notePeer(n, pkt, rssi, now) {
+  if (!pkt.sender || isSelf(n, pkt.sender) || (pkt.flags & FLAG_WAN)) return false;
+  var ex = n.peers[pkt.sender] || {};
+  n.peers[pkt.sender] = {
+    gwHops: pkt.gwHops,
+    reportedParent: pkt.type === 0x01 ? (pkt.body || '') : (ex.reportedParent || ''),
+    rssi: rssi, ts: now, ch: pkt.ch || ''
+  };
+  var alias = aliasOf(pkt.sender);
+  if (n.peers[alias]) { delete n.peers[alias]; bump(n.engine, 'peerAliasReplaced'); }
+  return true;
+}
+function lookupCi(map, key) {
+  for (var k in map) if (normName(k) === normName(key)) return map[k];
+  return '';
+}
+function channelPin(env, ch) { return lookupCi(env.channelPins || {}, ch); }
+function pinOk(n, ch) { var need = channelPin(n.engine, ch); return !need || need === lookupCi(n.pins, ch); }
+function hasWan(n) { return !n.wanOff && n.tier !== 'RELAY' && !n.suspended; }
+function t2Admitted(n, ch) {
+  return n.tier === 'FREE' && n.t2Admitted && sameChannel(n.channel, ch) && n.wanQuotaMinutes > 0;
+}
+function channelAllowed(n, ch) {
+  if (!ch || n.tier === 'RELAY') return false;
+  if (n.tier === 'FREE') return isFreeChannel(ch) || t2Admitted(n, ch);
+  return true;
+}
+// LiveKit room membership. PRO joins as a gateway (P2P-mode PRO models offline_p2p, as before);
+// FREE always has WAN access on the channels its tier allows (rule 1).
+function inLiveKit(n, ch) {
+  if (!hasWan(n) || !sameChannel(n.activeChannel, ch)) return false;
+  if (!channelAllowed(n, ch) || !pinOk(n, ch)) return false;
+  return n.tier === 'FREE' || n.isGW;
+}
+function liveProxies(n) {
+  var out = [];
+  if (!hasWan(n)) return out;
+  for (var k in n.proxies) if (n.proxies[k].live) out.push(n.proxies[k]);
+  return out;
+}
+function roomIdentities(env, ch) {
+  var out = [], list = env.nodes;
+  for (var i = 0; i < list.length; i++) {
+    var n = list[i];
+    if (inLiveKit(n, ch)) out.push(n.name);
+    var ps = liveProxies(n);
+    for (var j = 0; j < ps.length; j++) if (sameChannel(ps[j].channel, ch)) out.push('proxy-' + ps[j].t2);
+  }
+  return out;
+}
+function freshPeers(n) {
+  var now = envNow(n), out = [];
+  for (var nm in n.peers) {
+    var p = n.peers[nm];
+    if (now - p.ts <= PEER_TTL_MS) out.push({ name: nm, channel: p.ch || '', gateway: nm.indexOf('GW:') === 0 });
+  }
+  return out;
+}
+// What one device would show as the participant list of channel ch (deduplicated) and the raw entry count.
+function channelView(n, ch) {
+  var env = n.engine, room = roomIdentities(env, ch).map(displayIdentity);
+  var liveKit = inLiveKit(n, ch) ? room : [];
+  var server = hasWan(n) ? room : [];
+  var self = sameChannel(n.activeChannel, ch) ? [n.name] : [];
+  var peers = freshPeers(n), raw = self.length + liveKit.length + server.length;
+  for (var i = 0; i < peers.length; i++) if (sameChannel(peers[i].channel, ch)) raw++;
+  return { names: mergeParticipants(ch, self.concat(liveKit), server, peers), raw: raw };
+}
+
+// ─── tier state ───
+function initTierState(n) {
+  n.tier = 'PRO';               // servers before the tier system: every account was pro (parseTier)
+  n.wanQuotaMinutes = null;     // null = not metered
+  n.freeHome = FREE_CHANNELS[0];
+  n.t2Admitted = false;
+  n.pins = {};
+  n.suspended = false;
+  n.previousName = '';
+  n.roleSwitches = 0;
+  n.statuses = {};
+  n.proxies = {};
+  n.request = null;
+  n.avoid = {};
+  n.askBlockedUntil = 0;
+  n.statusSig = '';
+  n.statusAt = -1e12;
+  n.quotaAt = 0;
+  n.bleHold = {};
+  n.rxWanCount = 0;
+  n.freeEvictions = 0;
+  n._roleInit = false;
+  n._lastEp = '';
+  n._autoGwPromoteAt = 0;
+}
+function setNodeTier(n, tier) {
+  if (tier !== 'RELAY' && tier !== 'FREE' && tier !== 'PRO') return false;
+  n.tier = tier;
+  n.wanQuotaMinutes = tier === 'FREE' ? FREE_WAN_MINUTES : null;
+  n.t2Admitted = false;
+  if (tier === 'FREE') {
+    if (isFreeChannel(n.channel)) n.freeHome = n.channel;
+    else if (n.channel) n.channel = n.freeHome;
+  }
+  simLog(n, 'SYS', n.name + ' tier -> ' + tier);
+  return true;
+}
+function t2Detected(n, ch) {
+  var now = envNow(n);
+  for (var k in n.statuses) {
+    var s = n.statuses[k];
+    if (s.tier === 'pro' && now - s.at < STATUS_TTL_MS && sameChannel(s.activeChannel, ch)) return true;
+  }
+  return false;
+}
+// Channel change requested by the user (or a scenario). FREE may only take a PRO channel it hears over BLE.
+function setNodeChannel(n, ch) {
+  ch = ch || '';
+  if (n.tier !== 'FREE' || ch === '' || isFreeChannel(ch)) {
+    n.channel = ch;
+    n.t2Admitted = false;
+    if (n.tier === 'FREE' && ch) n.freeHome = ch;
+    return { ok: true };
+  }
+  var why = '';
+  if (!(n.wanQuotaMinutes > 0)) why = 'no WAN minutes left today';
+  else if (!t2Detected(n, ch)) why = ch + ' not detected over BLE';
+  if (why) {
+    bump(n.engine, 'freeJoinRefused');
+    simLog(n, 'WARN', n.name + ' (FREE) cannot join ' + ch + ': ' + why);
+    return { ok: false, reason: why };
+  }
+  n.channel = ch;
+  n.t2Admitted = true;
+  n.quotaAt = envNow(n);
+  bump(n.engine, 'freeT2Joins');
+  simLog(n, 'SYS', n.name + ' (FREE) joined PRO channel ' + ch + ' on quota (' + n.wanQuotaMinutes.toFixed(1) + ' min left)');
+  return { ok: true };
+}
+function evictFree(n, why) {
+  var from = n.channel;
+  n.channel = n.freeHome || FREE_CHANNELS[0];
+  n.t2Admitted = false;
+  n.freeEvictions++;
+  bump(n.engine, 'freeEvictions');
+  simLog(n, 'WARN', n.name + ' (FREE) left ' + from + ' -> ' + n.channel + ': ' + why);
+}
+
+// ─── control messages (type 0x03, flooded) ───
+function sendControl(n, body) {
+  if (n.bleOff || n.suspended) return;
+  var pid = n.engine.nextPid();
+  n.markSeen(pid);
+  var pkt = n.buildPacket(0x03, MAX_TTL, pid, body);
+  n.floodPacket(pkt, null);
+  bump(n.engine, 'ctrl_' + body.type);
+}
+function onControl(n, body, sender) {
+  var who = bareName(sender), key = normName(who);
+  if (body.type === 'STATUS') {
+    if (!n.statuses[key]) delete n.avoid[key];   // back in range: worth another try
+    n.statuses[key] = {
+      name: who,
+      tier: body.tier === 'free' || body.tier === 'pro' ? body.tier : 'relay',
+      wan: body.wan === true,
+      needsWanProxy: body.needsWanProxy === true,
+      activeChannel: String(body.activeChannel || ''),
+      at: envNow(n)
+    };
+  } else if (body.type === 'PROXY_WAN_REQ') {
+    if (isForMe(n, body)) serveProxy(n, body, sender);
+  } else if (body.type === 'PROXY_WAN_PING') {
+    if (isForMe(n, body)) {
+      var p = n.proxies[key];
+      replyProxy(n, body.reqId, p && p.reqId === body.reqId && p.live ? null : { status: 0, error: 'Proxy gone' });
+      bump(n.engine, 'proxyPingsAnswered');
+    }
+  } else if (body.type === 'PROXY_WAN_RES') {
+    onProxyReply(n, body);
+  } else if (body.type === 'PROXY_WAN_END') {
+    if (n.request && n.request.id === body.reqId) n.request = null;
+    var p2 = n.proxies[key];
+    if (p2 && p2.reqId === body.reqId) closeProxy(n, key, 'released', false);
+  }
+}
+function isForMe(n, body) {
+  var to = String(body.to || '');
+  return to !== '' && matchesWire('P2P:' + to, to, n.name);
+}
+
+// ─── JS bridge tick (WanBridge.tick + useWanQuota tick), paused while iOS is suspended ───
+function bridgeTick(n) {
+  if (n.suspended) return;
+  var now = envNow(n);
+  for (var k in n.statuses) if (now - n.statuses[k].at >= STATUS_TTL_MS) delete n.statuses[k];
+  var wd = 0;
+  for (var pidKey in n.wanDelivered) { if (++wd > 4096) { n.wanDelivered = {}; break; } }  // BLE copy never came
+  if (n.tier === 'FREE' && n.t2Admitted) {
+    if (!sameChannel(n.channel, n.activeChannel)) n.t2Admitted = false;
+    else {
+      var step = Math.min(MAX_QUOTA_STEP_MS, Math.max(0, now - n.quotaAt));
+      n.quotaAt = now;
+      var scale = n.engine.quotaScale || 1;
+      n.wanQuotaMinutes = Math.max(0, n.wanQuotaMinutes - step * scale / 60000);
+      bump(n.engine, 'quotaChargedMs', step * scale);
+      if (n.wanQuotaMinutes <= 0) { n.wanQuotaMinutes = 0; evictFree(n, 'daily WAN quota used up'); }
+    }
+  }
+  var needed = needsProxy(n);
+  sendStatus(n, now, needed);
+  manageRequest(n, now, needed);
+  checkProxies(n, now);
+}
+function sendStatus(n, now, needed) {
+  var body = { type: 'STATUS', tier: n.tier.toLowerCase(), wan: hasWan(n), needsWanProxy: needed, activeChannel: n.activeChannel };
+  var sig = JSON.stringify(body);
+  if (sig === n.statusSig && now - n.statusAt < STATUS_MS) return;
+  n.statusSig = sig;
+  n.statusAt = now;
+  sendControl(n, body);
+}
+
+// ─── PRO without WAN: find a carrier (T2-via-T1) ───
+function needsProxy(n) {
+  if (n.tier !== 'PRO' || hasWan(n) || n.isGW || !n.activeChannel || isFreeChannel(n.activeChannel)) return false;
+  var peers = freshPeers(n);
+  for (var i = 0; i < peers.length; i++) {
+    if (peers[i].gateway && sameChannel(peers[i].channel, n.activeChannel)) return false;  // a gateway bridges us
+  }
+  return true;
+}
+function manageRequest(n, now, needed) {
+  var r = n.request;
+  if (r && (!needed || !sameChannel(r.channel, n.activeChannel))) {
+    sendControl(n, { type: 'PROXY_WAN_END', reqId: r.id, to: r.carrier });
+    n.request = null;
+  }
+  if (!needed || now < n.askBlockedUntil) return;
+  var cur = n.request;
+  if (cur) {
+    if (cur.on) {
+      // A missing STATUS is not a reason to leave: a carrier with its screen off still answers pings.
+      var st = n.statuses[normName(cur.carrier)];
+      if (now - cur.heardAt > PROXY_SILENCE_MS || (st && st.wan === false)) giveUp(n, now, cur.carrier, AVOID_MS);
+      else if (now - cur.sentAt > PING_MS) {
+        cur.sentAt = now;
+        sendControl(n, { type: 'PROXY_WAN_PING', reqId: cur.id, to: cur.carrier });
+      }
+    } else if (now - cur.sentAt > ASK_RETRY_MS) {
+      if (cur.tries >= ASK_TRIES) giveUp(n, now, cur.carrier, AVOID_SILENT_MS);
+      else askCarrier(n, cur, now);
+    }
+    if (n.request) return;
+  }
+  var cands = [];
+  for (var k in n.statuses) {
+    var s = n.statuses[k];
+    if (s.wan && s.tier !== 'relay' && now >= (n.avoid[k] || 0)) cands.push(s);
+  }
+  if (cands.length === 0) return;
+  cands.sort(function(a, b) {
+    return a.tier === b.tier ? (a.name < b.name ? -1 : 1) : (a.tier === 'free' ? -1 : 1);
+  });
+  n.request = { id: 'r' + n.id + '-' + n.engine.nextPid(), carrier: cands[0].name, channel: n.activeChannel,
+                on: false, sentAt: 0, tries: 0, heardAt: now };
+  askCarrier(n, n.request, now);
+}
+function askCarrier(n, r, now) {
+  r.sentAt = now;
+  r.tries++;
+  simLog(n, 'SYS', n.name + ' asks ' + r.carrier + ' to carry ' + r.channel + ' (try ' + r.tries + ')');
+  sendControl(n, { type: 'PROXY_WAN_REQ', reqId: r.id, to: r.carrier, t2AuthToken: 'pro:' + n.name,
+                   channelName: r.channel, pin: lookupCi(n.pins, r.channel) });
+}
+function giveUp(n, now, carrier, avoidMs) {
+  n.avoid[normName(carrier)] = now + avoidMs;
+  n.request = null;
+}
+function onProxyReply(n, body) {
+  var r = n.request;
+  if (!r || r.id !== body.reqId) return;
+  var now = envNow(n);
+  if (body.ok === true) {
+    if (!r.on) { simLog(n, 'SYS', r.carrier + ' carries ' + r.channel + ' for ' + n.name); bump(n.engine, 'proxyAccepted'); }
+    r.on = true;
+    r.heardAt = now;
+    return;
+  }
+  simLog(n, 'WARN', n.name + ' proxy refused (' + body.status + ' ' + (body.error || '') + ')');
+  bump(n.engine, 'proxyRefused_' + body.status);
+  n.request = null;
+  if (body.status === 401) n.askBlockedUntil = now + AUTH_BLOCK_MS;
+  else if (body.status === 403 || body.status === 404) n.askBlockedUntil = now + AVOID_MS;  // no other carrier can help
+  else giveUp(n, now, r.carrier, AVOID_MS);
+}
+
+// ─── Device with WAN: carry a PRO user's channel ───
+function replyProxy(n, reqId, err) {
+  sendControl(n, err ? { type: 'PROXY_WAN_RES', reqId: reqId, ok: false, status: err.status, error: err.error }
+                     : { type: 'PROXY_WAN_RES', reqId: reqId, ok: true });
+}
+// Server side of POST /proxy-token
+function proxyTokenCheck(env, token, ch, pin, sender) {
+  var user = String(token).indexOf('pro:') === 0 ? findNodeByName(env, String(token).slice(4)) : null;
+  if (!user || user.tier !== 'PRO') return { status: 401, error: 'Not a Pro session' };
+  var need = channelPin(env, ch);
+  if (need && need !== pin) return { status: 403, error: 'Wrong PIN' };
+  if (!matchesWire(sender, bareName(sender), user.name)) return { status: 403, error: 'Token does not match sender' };
+  return null;
+}
+function serveProxy(n, body, sender) {
+  var ch = String(body.channelName || '');
+  if (n.tier === 'RELAY' || !hasWan(n) || !ch || typeof body.t2AuthToken !== 'string') return;
+  var key = normName(bareName(sender)), cur = n.proxies[key];
+  if (cur && sameChannel(cur.channel, ch)) {
+    cur.reqId = String(body.reqId);   // a retry, or a new request for what we already carry
+    if (cur.live) replyProxy(n, body.reqId, null);
+    return;
+  }
+  if (cur) closeProxy(n, key, 'channel changed', false);
+  var count = 0;
+  for (var k in n.proxies) count++;
+  if (count >= MAX_PROXIES) { replyProxy(n, body.reqId, { status: 503, error: 'Busy' }); return; }
+  var p = { t2: bareName(sender), channel: ch, reqId: String(body.reqId), live: false, since: envNow(n) };
+  n.proxies[key] = p;
+  n.engine.schedule(PROXY_CONNECT_MS, function() {
+    if (n.proxies[key] !== p) return;
+    var err = hasWan(n) ? proxyTokenCheck(n.engine, body.t2AuthToken, ch, String(body.pin || ''), sender)
+                        : { status: 0, error: 'Carrier lost WAN' };
+    if (err) { delete n.proxies[key]; replyProxy(n, p.reqId, err); return; }
+    p.live = true;
+    p.since = envNow(n);
+    bump(n.engine, 'proxiesOpened');
+    simLog(n, 'SYS', n.name + ' carries ' + ch + ' for ' + p.t2 + ' (unmetered)');
+    replyProxy(n, p.reqId, null);
+  });
+}
+function checkProxies(n, now) {
+  for (var key in n.proxies) {
+    var p = n.proxies[key], s = n.statuses[key];
+    if (!hasWan(n)) closeProxy(n, key, 'our WAN is gone', true);
+    else if (!s) {
+      // Native hellos continue while the other phone's screen is off and its STATUS timer sleeps.
+      var near = false, peers = freshPeers(n);
+      for (var i = 0; i < peers.length; i++) {
+        if (!peers[i].gateway && matchesWire(peers[i].name, bareName(peers[i].name), p.t2) &&
+            sameChannel(peers[i].channel, p.channel)) { near = true; break; }
+      }
+      if (!near && now - p.since > STATUS_TTL_MS) closeProxy(n, key, 'out of BLE range', true);
+    }
+    // Ignore a status older than the request, and never judge by the GW: name (a89a520).
+    else if (s.at <= p.since) continue;
+    else if (s.wan) closeProxy(n, key, 'has its own WAN', true);
+    else if (!s.needsWanProxy || !sameChannel(s.activeChannel, p.channel)) closeProxy(n, key, 'no longer needed', true);
+  }
+}
+function closeProxy(n, key, why, notify) {
+  var p = n.proxies[key];
+  if (!p) return;
+  delete n.proxies[key];
+  bump(n.engine, 'proxiesClosed');
+  simLog(n, 'SYS', n.name + ' stopped carrying ' + p.channel + ' for ' + p.t2 + ': ' + why);
+  if (notify) sendControl(n, { type: 'PROXY_WAN_END', reqId: p.reqId });
+}
+
+// ─── Voice across WAN (LiveKit). Mesh frames keep their pid, so the duplicate cache covers BLE and WAN ───
+function bridgesChannel(n, ch) {
+  if (n.tier !== 'PRO' || !n.isGW || !inLiveKit(n, ch)) return false;
+  var peers = freshPeers(n);
+  for (var i = 0; i < peers.length; i++) if (!peers[i].gateway && sameChannel(peers[i].channel, ch)) return true;
+  return false;
+}
+// injectOne: buildPacket(0x02, MAX_TTL, pid, isGw=false, sender, channel, body, FLAG_WAN)
+function wanFrame(n, pkt) {
+  return { type: pkt.type, ttl: MAX_TTL, pid: pkt.pid, flags: FLAG_WAN, gwHops: n.gwHops,
+           sender: pkt.sender, ch: pkt.ch, body: pkt.body };
+}
+function checkFrame(env, pkt) {
+  var b = pkt.body;
+  if (!b || b.sr !== VOICE_SAMPLE_RATE || b.n !== FRAME_SAMPLES) bump(env, 'badFrames');
+}
+function playVoice(n, pkt, viaWan) {
+  if (n.wanDelivered[pkt.pid]) {
+    n.rxEchoCount++;
+    delete n.wanDelivered[pkt.pid];
+    bump(n.engine, 'echoSuppressed');
+    return;
+  }
+  n.rxCount++;
+  if (viaWan) n.rxWanCount++;
+  checkFrame(n.engine, pkt);
+  if (n.engine.recordDelivery) n.engine.recordDelivery(pkt.pid, n.id, n.activeChannel);
+}
+// MeshNearbyModule.injectWanVoice(data, channel, play, flood)
+function injectWanVoice(n, pkt, play, flood) {
+  if (n.suspended) return;
+  if (!n.markSeen(pkt.pid)) { bump(n.engine, 'wanDupDropped'); return; }
+  if (play && sameChannel(n.activeChannel, pkt.ch) && !isSelf(n, pkt.sender)) playVoice(n, pkt, true);
+  if (flood) { bump(n.engine, 'wanInjected'); n.floodPacket(wanFrame(n, pkt), null); }
+}
+// TOPIC_UP: a mesh frame published to every member of the channel's LiveKit room
+function wanUplink(from, pkt) {
+  var env = from.engine;
+  bump(env, 'wanUp');
+  env.schedule(WAN_LATENCY_MS, function() {
+    var list = env.nodes;
+    for (var i = 0; i < list.length; i++) {
+      var m = list[i];
+      if (m === from) continue;
+      if (inLiveKit(m, pkt.ch)) injectWanVoice(m, pkt, true, bridgesChannel(m, pkt.ch));
+      var ps = liveProxies(m);
+      for (var j = 0; j < ps.length; j++) {
+        // Silent on the carrier unless it is in the channel itself (a89a520)
+        if (sameChannel(ps[j].channel, pkt.ch)) injectWanVoice(m, pkt, sameChannel(m.activeChannel, pkt.ch), true);
+      }
+    }
+  });
+}
+// Our own mic while in a LiveKit room: audio track to every member, TOPIC_DOWN data to those who asked
+function wanTalk(n, pkt) {
+  var ch = pkt.ch;
+  if (!inLiveKit(n, ch)) return;
+  var env = n.engine, list = env.nodes;
+  for (var i = 0; i < list.length; i++) {
+    var m = list[i];
+    if (m !== n && inLiveKit(m, ch)) m.wanDelivered[pkt.pid] = true;   // BLE copy will be echo-suppressed
+  }
+  env.schedule(WAN_LATENCY_MS, function() {
+    for (var i2 = 0; i2 < list.length; i2++) {
+      var m2 = list[i2];
+      if (m2 === n) continue;
+      if (inLiveKit(m2, ch) && m2.wanDelivered[pkt.pid]) {
+        delete m2.wanDelivered[pkt.pid];
+        m2.rxCount++;
+        m2.rxWanCount++;
+        checkFrame(env, pkt);
+        if (env.recordDelivery) env.recordDelivery(pkt.pid, m2.id, m2.activeChannel);
+        m2.wanDelivered[pkt.pid] = true;
+        if (bridgesChannel(m2, ch)) injectWanVoice(m2, pkt, false, true);   // relay, never play twice
+      }
+      var ps = liveProxies(m2);
+      for (var j = 0; j < ps.length; j++) {
+        if (sameChannel(ps[j].channel, ch)) injectWanVoice(m2, pkt, false, true);
+      }
+    }
+  });
+}
+// MeshVoiceTap kind "mesh": a BLE frame heard for the first time that has neither passed a gateway
+// (FLAG_GW, already on LiveKit) nor come from WAN (FLAG_WAN) — no WAN -> BLE -> WAN loops
+function wanTapMesh(n, pkt) {
+  if (pkt.type !== 0x02 || !pkt.ch || (pkt.flags & (FLAG_GW | FLAG_WAN))) return;
+  if (bridgesChannel(n, pkt.ch)) wanUplink(n, pkt);
+  // Anyone on a carried channel goes out once (a89a520): through their own proxy if they have one, else any.
+  var ps = liveProxies(n);
+  for (var i = 0; i < ps.length; i++) {
+    if (sameChannel(ps[i].channel, pkt.ch)) { bump(n.engine, 'proxyUp'); wanUplink(n, pkt); return; }
+  }
+}
+
+// ─── In-place GW <-> P2P role switch (a89a520) ───
+function roleTick(n, now) {
+  if (!n._roleInit) {
+    n._roleInit = true;
+    n._autoGwActive = !n.wanOff;
+    n._wanWasOff = n.wanOff;
+    n._lastEp = n.endpointName;
+  }
+  var gwMode = (n.mode === 'GW' || n.mode === 'Auto') && n.tier === 'PRO';
+  if (!gwMode) {
+    n._autoGwActive = !n.wanOff;
+    n._autoGwDemoteAt = 0;
+    n._autoGwPromoteAt = 0;
+    n._wanWasOff = n.wanOff;
+  } else if (!n.suspended) {
+    if (n.wanOff && !n._wanWasOff) {
+      n._autoGwDemoteAt = now + (GW_DEMOTE_MS[n.platform] || 1950);
+      n._autoGwPromoteAt = 0;
+      if (n.engine.event) n.engine.event('wan_cut', n.name);
+    }
+    if (!n.wanOff && n._wanWasOff) {
+      n._autoGwDemoteAt = 0;
+      n._autoGwPromoteAt = n._autoGwActive ? 0 : now + GW_PROMOTE_MS;
+      if (n.engine.event) n.engine.event('wan_up', n.name);
+    }
+    if (n._autoGwDemoteAt > 0 && now >= n._autoGwDemoteAt) {
+      n._autoGwActive = false;
+      n._autoGwDemoteAt = 0;
+      if (n.engine.event) n.engine.event('gw_demoted', n.name);
+    }
+    if (n._autoGwPromoteAt > 0 && now >= n._autoGwPromoteAt) {
+      n._autoGwActive = true;
+      n._autoGwPromoteAt = 0;
+      if (n.engine.event) n.engine.event('gw_promoted', n.name);
+    }
+    n._wanWasOff = n.wanOff;
+  }
+  var ep = n.endpointName;
+  if (ep !== n._lastEp) { onRoleSwitch(n, n._lastEp); n._lastEp = ep; }
+}
+// startMeshNode with the same user: keep links, remember the old name, repeat hellos
+function onRoleSwitch(n, prev) {
+  n.previousName = prev;
+  delete n.peers[n.endpointName];
+  n.bestParent = '';
+  n.gwHops = 255;
+  n.roleSwitches++;
+  bump(n.engine, 'roleSwitches');
+  if (n.platform === 'android') bump(n.engine, 'radioRestarts');   // restartRadio("role switch"): GATT links kept
+  simLog(n, 'SYS', n.name + ' role switch ' + prev + ' -> ' + n.endpointName + ' (links kept)');
+  n.ctrlUntil = {};
+  n.sendHello();
+  for (var i = 0; i < ROLE_HELLO_REPEAT_MS.length; i++) {
+    n.engine.schedule(ROLE_HELLO_REPEAT_MS[i], function() { n.ctrlUntil = {}; n.sendHello(); });
+  }
+}
+
+// ─── iOS background suspension: frozen JS + native, neighbours buffer per-link BLE queues ───
+function setSuspended(n, on) {
+  if (n.platform !== 'ios') return false;
+  on = !!on;
+  if (n.suspended === on) return true;
+  n.suspended = on;
+  if (on) {
+    bump(n.engine, 'suspensions');
+    simLog(n, 'WARN', n.name + ' suspended in background (neighbours queue BLE frames)');
+  } else {
+    bump(n.engine, 'wakes');
+    simLog(n, 'SYS', n.name + ' woke up, draining per-link BLE queues');
+    drainHeld(n);
+    n.sendHello();
+  }
+  return true;
+}
+function holdPacket(from, to, fp) {
+  var q = from.bleHold[to.id] || (from.bleHold[to.id] = []);
+  var cap = BLE_TXQ_MAX[from.platform] || 10;
+  while (q.length >= cap) { q.shift(); bump(from.engine, 'bleHoldDrops'); }
+  q.push(fp);
+  bump(from.engine, 'bleHeld');
+  maxStat(from.engine, 'bleHoldMaxDepth', q.length);
+}
+function drainHeld(n) {
+  var env = n.engine, list = env.nodes;
+  for (var i = 0; i < list.length; i++) {
+    var o = list[i], q = o.bleHold[n.id];
+    if (!q || q.length === 0) continue;
+    delete o.bleHold[n.id];
+    if (!getLinkInfo(o, n)) { bump(env, 'bleHoldLost', q.length); continue; }
+    for (var j = 0; j < q.length; j++) env.requeue(q[j], o, n);
+    bump(env, 'bleHoldDrained', q.length);
+  }
+}
+function heldDepth(env) {
+  var total = 0, list = env.nodes;
+  for (var i = 0; i < list.length; i++) for (var k in list[i].bleHold) total += list[i].bleHold[k].length;
+  return total;
+}
+// ════ END SHARED TIER/WAN BLOCK ══════════════════════════════════════════════
+
 // ═══════════════════════════════════════════════════════════════════════════
 //  GEOMETRY HELPERS
 // ═══════════════════════════════════════════════════════════════════════════
@@ -39,7 +686,9 @@ function getLinkInfo(a, b) {
     return dist <= RANGE[tr] ? { transport: tr } : null;
   }
   if (!isAndA && !isAndB) {
-    const mcOk = !a.locked && !a.mcOff && !b.locked && !b.mcOff && !a.bleOff && !b.bleOff;
+    // MC/AWDL needs both apps in the foreground (a suspended app is never foreground)
+    const mcOk = !a.locked && !a.mcOff && !b.locked && !b.mcOff && !a.bleOff && !b.bleOff &&
+                 !a.suspended && !b.suspended;
     if (mcOk && dist <= RANGE['MC']) return { transport: 'MC' };
     if (!a.bleOff && !b.bleOff && dist <= RANGE['1M']) return { transport: '1M' };
     return null;
@@ -100,12 +749,17 @@ class SimNode {
     this._autoGwDemoteAt = 0;
     // Engine back-reference (set by SimEngine.addNode)
     this.engine = null;
+    // Tier / WAN quota / proxy / role-switch / suspension state (shared block)
+    initTierState(this);
+    this._everSeen = new Set();   // test instrumentation: pid re-accepted after ring eviction = loop
   }
 
+  // Only PRO can be a gateway, and a gateway without WAN runs as P2P (a89a520) once the
+  // role switch lands (roleTick: Android 1200 ms, iOS 1950 ms after WAN loss).
   get isGW() {
-    if (this.mode === 'GW') return true;
-    if (this.mode === 'Auto') return !this.wanOff && this._autoGwActive;
-    return false;
+    if (this.tier !== 'PRO') return false;
+    if (this.mode !== 'GW' && this.mode !== 'Auto') return false;
+    return this._autoGwActive;
   }
 
   get endpointName() {
@@ -113,12 +767,16 @@ class SimNode {
   }
 
   get activeChannel() {
-    return this.mode === 'Pure Relay' ? '' : this.channel;
+    if (this.mode === 'Pure Relay' || this.tier === 'RELAY') return '';
+    if (this.tier === 'FREE' && this.channel && !isFreeChannel(this.channel) && !this.t2Admitted) return '';
+    return this.channel;
   }
 
   get micLive() {
-    return (this.pttHeld || this.pttLatched) && this.activeChannel !== '' && !this.bleOff;
+    return (this.pttHeld || this.pttLatched) && this.activeChannel !== '' && !this.bleOff && !this.suspended;
   }
+
+  sendHello() { if (this.engine) this.engine._sendHello(this); }
 
   recomputeRoute(now) {
     if (this.isGW) { this.gwHops = 0; this.bestParent = this.endpointName; return; }
@@ -145,6 +803,8 @@ class SimNode {
   markSeen(pid) {
     if (this.seenIds[pid]) return false;
     this.seenIds[pid] = true;
+    if (this._everSeen.has(pid)) { if (this.engine) this.engine.loopCount++; }
+    else this._everSeen.add(pid);
     this.seenOrder.push(pid);
     while (this.seenOrder.length > PID_RING) {
       delete this.seenIds[this.seenOrder.shift()];
@@ -167,7 +827,8 @@ class SimNode {
     const now = this.engine ? this.engine.time : 0;
     const isVoice = (pkt.type === 0x02);
     this.recomputeRoute(now);
-    const isUpstream = isVoice && !this.isGW && this.bestParent !== '' && !(pkt.flags & 1);
+    // Downstream (FLAG_GW) and WAN-injected (FLAG_WAN, native mustFlood) frames always flood
+    const isUpstream = isVoice && !this.isGW && this.bestParent !== '' && !(pkt.flags & (FLAG_GW | FLAG_WAN));
     const nodes = this.engine ? this.engine.nodes : [];
     const links = getLinksForNode(this, nodes);
 
@@ -226,40 +887,42 @@ class SimNode {
              sender: pkt.sender, ch: pkt.ch, body: pkt.body }
     };
     q.push(fp.id);
-    if (this.engine) this.engine.inFlight.push(fp);
+    if (this.engine) {
+      this.engine.inFlight.push(fp);
+      if (pkt.type === 0x02) maxStat(this.engine, 'maxTalkerQ', q.length);
+    }
   }
 
   handleIncoming(pkt, fromNode) {
     const now = this.engine ? this.engine.time : 0;
-    if (!this.markSeen(pkt.pid)) return;
-
-    // Update peer routing table
-    if (pkt.sender && pkt.sender !== this.endpointName) {
-      const rssi = Math.max(-100, Math.round(-40 - nodeDist(this, fromNode) * 0.08));
-      const ex = this.peers[pkt.sender] || {};
-      this.peers[pkt.sender] = {
-        gwHops: pkt.gwHops,
-        reportedParent: pkt.type === 0x01 ? (pkt.body || '') : (ex.reportedParent || ''),
-        rssi, ts: now
-      };
-      this.recomputeRoute(now);
+    if (!this.markSeen(pkt.pid)) {
+      // Duplicate. A voice frame already heard through LiveKit (audio track or injected WAN data)
+      // is the WAN echo of this BLE copy.
+      if (pkt.type === 0x02 && this.wanDelivered[pkt.pid]) {
+        this.rxEchoCount++;
+        delete this.wanDelivered[pkt.pid];
+        if (this.engine) bump(this.engine, 'echoSuppressed');
+      }
+      return;
     }
 
+    // Update peer routing table (skips self incl. previous name, and WAN-injected talkers)
+    const rssi = Math.max(-100, Math.round(-40 - nodeDist(this, fromNode) * 0.08));
+    if (notePeer(this, pkt, rssi, now)) this.recomputeRoute(now);
+
     // Voice RX — channel match vs WAN echo suppression vs mismatch
-    if (pkt.type === 0x02 && pkt.sender !== this.endpointName && pkt.ch) {
+    if (pkt.type === 0x02 && !isSelf(this, pkt.sender) && pkt.ch) {
       if (this.activeChannel !== '' && pkt.ch.toLowerCase() === this.activeChannel.toLowerCase()) {
-        if (this.wanDelivered[pkt.pid]) {
-          // Already delivered via simulated LiveKit WAN — suppress BLE duplicate
-          this.rxEchoCount++;
-          delete this.wanDelivered[pkt.pid];
-          if (this.engine) this.engine.echoSuppressed++;
-        } else {
-          this.rxCount++;
-          if (this.engine) this.engine.recordDelivery(pkt.pid, this.id, pkt.ch);
-        }
+        playVoice(this, pkt, false);
       } else if (this.activeChannel !== '') {
         this.rxIgnCount++;
       }
+      wanTapMesh(this, pkt);
+    }
+
+    // Tier / WAN-sharing control messages (STATUS, PROXY_WAN_*)
+    if (pkt.type === 0x03 && pkt.body && pkt.body.type && pkt.body.type !== 'AUTH_REQ' && pkt.body.type !== 'AUTH_RES') {
+      onControl(this, pkt.body, pkt.sender);
     }
 
     // BLE Gateway Auth Proxy: 0x03 AUTH_REQ / AUTH_RES
@@ -315,12 +978,38 @@ class SimEngine {
     this.voiceSent      = {};  // pid -> { senderId, ch, sentAt }
     this.voiceDelivered = {};  // pid -> Set<nodeId>
     this.queueDrops     = { S8: 0, S2: 0, MC: 0, '1M': 0 };
-    this.loopCount      = 0;   // PID seen after ring eviction
-    this.echoSuppressed = 0;   // BLE packets suppressed as WAN duplicates
+    this.loopCount      = 0;   // PID re-accepted by a node after ring eviction (flood loop)
     this.authProxied    = 0;   // 0x03 AUTH_REQ packets proxied by GW nodes
     this.authSucceeded  = 0;   // 0x03 AUTH_RES ok=true received
     this.authFailed     = 0;   // 0x03 AUTH_RES ok=false received
     this.events         = [];  // { time, type, data } for convergence tracking
+    // Tier / WAN-sharing environment (shared block)
+    this.stats          = {};  // counters bumped by the shared block
+    this.scheduled      = [];  // { at, fn } — timers (proxy connect, repeated hellos, WAN latency)
+    this.bridgeTimers   = {};
+    this.channelPins    = {};  // server-side channel PINs
+    this.quotaScale     = 1;   // quota clock multiplier (scenarios burn 30 min in seconds)
+    this.dupPlays       = 0;   // same frame played twice by one device
+    this.crossChannelPlays = 0;// frame played on a channel other than the talker's
+    this.logs           = [];
+    this.verbose        = false;
+  }
+
+  get echoSuppressed() { return this.stats.echoSuppressed || 0; }
+
+  // ── env interface for the shared block ──
+  now() { return this.time; }
+  nextPid() { return ++this.pktCounter; }
+  schedule(delayMs, fn) { this.scheduled.push({ at: this.time + delayMs, fn }); }
+  log(dir, msg) {
+    this.logs.push('[' + (this.time / 1000).toFixed(2) + 's] ' + dir + ': ' + msg);
+    if (this.logs.length > 400) this.logs.shift();
+    if (this.verbose) console.log('    ' + this.logs[this.logs.length - 1]);
+  }
+  event(type, node) { this.events.push({ time: this.time, type, node }); }
+  requeue(fp, from, to) {
+    fp.arrivalTime = this.time + TRAVEL_BASE_MS + nodeDist(from, to) * TRAVEL_PER_M;
+    this.inFlight.push(fp);
   }
 
   addNode(node) {
@@ -340,12 +1029,42 @@ class SimEngine {
 
   recordDelivery(pid, receiverId, ch) {
     if (!this.voiceDelivered[pid]) this.voiceDelivered[pid] = new Set();
-    this.voiceDelivered[pid].add(receiverId);
+    const set = this.voiceDelivered[pid];
+    if (set.has(receiverId)) this.dupPlays++;
+    set.add(receiverId);
+    const sent = this.voiceSent[pid];
+    if (sent && normName(sent.ch) !== normName(ch)) this.crossChannelPlays++;
+    if (this.onPlay) this.onPlay(pid, receiverId);
+  }
+
+  _runScheduled() {
+    for (let guard = 0; guard < 8; guard++) {
+      const due = this.scheduled.filter(s => s.at <= this.time);
+      if (due.length === 0) return;
+      this.scheduled = this.scheduled.filter(s => s.at > this.time);
+      due.sort((a, b) => a.at - b.at);
+      for (const s of due) s.fn();
+    }
   }
 
   tick(dt) {
     this.time += dt;
     const now = this.time;
+
+    // GW <-> P2P role switches (Auto and GW modes; a gateway without WAN runs as P2P)
+    for (const n of this.nodes) roleTick(n, now);
+
+    // Timers (proxy connects, repeated hellos, LiveKit latency)
+    this._runScheduled();
+
+    // JS bridge tick per node every BRIDGE_TICK_MS, deterministically staggered
+    for (const n of this.nodes) {
+      if (this.bridgeTimers[n.id] === undefined) this.bridgeTimers[n.id] = now - ((n.id * 137) % BRIDGE_TICK_MS);
+      if (now - this.bridgeTimers[n.id] >= BRIDGE_TICK_MS) {
+        this.bridgeTimers[n.id] = now;
+        bridgeTick(n);
+      }
+    }
 
     // Hello timers
     for (const n of this.nodes) {
@@ -379,36 +1098,18 @@ class SimEngine {
             const jbTalker = jbLink[fp.sender];
             if (jbTalker) { const idx = jbTalker.indexOf(fp.id); if (idx !== -1) jbTalker.splice(idx, 1); }
           }
-          // Deliver only if link still valid
-          if (getLinkInfo(fromNode, toNode)) toNode.handleIncoming(fp.pkt, fromNode);
+          // Deliver only if link still valid; a suspended iOS peer leaves the frame in our per-link queue
+          if (getLinkInfo(fromNode, toNode)) {
+            if (toNode.suspended) holdPacket(fromNode, toNode, fp);
+            else toNode.handleIncoming(fp.pkt, fromNode);
+          }
         }
       } else {
         remaining.push(fp);
       }
     }
+    // (packets queued by handleIncoming during the loop are visited by for-of and kept in `remaining`)
     this.inFlight = remaining;
-
-    // Auto-mode WAN-change transitions (matches server.js simTick)
-    for (const n of this.nodes) {
-      if (n.mode !== 'Auto') { n._wanWasOff = n.wanOff; continue; }
-      if (n.wanOff && !n._wanWasOff) {
-        n._autoGwDemoteAt = now + AUTO_DEMOTE_MS;
-        this.events.push({ time: now, type: 'wan_cut', node: n.name });
-      }
-      if (!n.wanOff && n._wanWasOff) {
-        n._autoGwActive = true;
-        n._autoGwDemoteAt = 0;
-        n.recomputeRoute(now);
-        this.events.push({ time: now, type: 'wan_up', node: n.name });
-      }
-      if (n._autoGwDemoteAt > 0 && now >= n._autoGwDemoteAt) {
-        n._autoGwActive = false;
-        n._autoGwDemoteAt = 0;
-        n.recomputeRoute(now);
-        this.events.push({ time: now, type: 'gw_demoted', node: n.name });
-      }
-      n._wanWasOff = n.wanOff;
-    }
 
     // Prune stale peers
     for (const n of this.nodes) {
@@ -427,7 +1128,7 @@ class SimEngine {
   }
 
   _sendHello(n) {
-    if (n.bleOff) return;
+    if (n.bleOff || n.suspended) return;
     const pid = ++this.pktCounter;
     n.markSeen(pid);
     n.recomputeRoute(this.time);
@@ -440,18 +1141,12 @@ class SimEngine {
     const pid = ++this.pktCounter;
     n.markSeen(pid);
     n.txCount++;
-    const pkt = n.buildPacket(0x02, MAX_TTL, pid, null);
+    // 20 ms frame at 8 kHz; Android captures at CAPTURE_RATE and resamples down natively
+    const frame = { sr: VOICE_SAMPLE_RATE, n: FRAME_SAMPLES, cap: CAPTURE_RATE[n.platform] || VOICE_SAMPLE_RATE };
+    const pkt = n.buildPacket(0x02, MAX_TTL, pid, frame);
     this.recordSend(pid, n.id, n.activeChannel);
-    // If GW talker, simulate LiveKit WAN delivery so other WAN nodes echo-suppress BLE copy
-    if (n.isGW && !n.wanOff && n.activeChannel) {
-      const txCh = n.activeChannel.toLowerCase();
-      for (const peer of this.nodes) {
-        if (peer === n || peer.wanOff || !peer.isGW) continue;
-        if (peer.activeChannel.toLowerCase() === txCh) {
-          peer.wanDelivered[pid] = true;
-        }
-      }
-    }
+    // In a LiveKit room: audio track to members (their BLE copy is echo-suppressed), TOPIC_DOWN to wanters
+    wanTalk(n, pkt);
     n.floodPacket(pkt, null);
   }
 
@@ -1101,6 +1796,510 @@ function scenario8() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
+//  HELPERS FOR SCENARIOS 9-13 (tiers, WAN sharing, platform edges)
+// ═══════════════════════════════════════════════════════════════════════════
+function trackPlays(eng) {
+  const plays = [];
+  const seen = new Set();
+  eng.onPlay = (pid, rx) => { plays.push({ pid: +pid, rx, t: eng.time }); seen.add(pid + ':' + rx); };
+  return { plays, has: (pid, rx) => seen.has(pid + ':' + rx) };
+}
+
+// Fraction of `talker`'s frames sent in [fromT, toT] that each listener played
+function deliveredFraction(eng, tracker, talker, listeners, fromT, toT) {
+  let expected = 0, got = 0;
+  for (const pid in eng.voiceSent) {
+    const s = eng.voiceSent[pid];
+    if (s.senderId !== talker.id || s.sentAt < fromT || s.sentAt > toT) continue;
+    for (const l of listeners) { expected++; if (tracker.has(pid, l.id)) got++; }
+  }
+  return expected ? got / expected : 0;
+}
+
+function playsFrom(eng, tracker, talker, rx, fromT, toT) {
+  return tracker.plays.filter(p => {
+    const s = eng.voiceSent[p.pid];
+    return s && s.senderId === talker.id && p.rx === rx.id && s.sentAt >= fromT && s.sentAt <= toT;
+  }).length;
+}
+
+function pct(x) { return (x * 100).toFixed(1) + '%'; }
+
+function checks(list) {
+  const failed = list.filter(c => !c[1]).map(c => c[0]);
+  return { pass: failed.length === 0, failed };
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  SCENARIO 9 — T2-via-T1 Quota Exhaustion & Unbilled Proxy
+//  Part A: FREE (T1) hears a PRO (T2) channel over BLE, joins it on its 30-min daily quota while
+//          streaming; quota hits 0 mid-stream → removed from the PRO channel, back on Alpha,
+//          WAN + BLE kept, no local packets dropped.
+//  Part B: PRO without WAN is carried by a FREE node's WAN (PROXY_WAN_REQ/RES/PING/END):
+//          neither node is billed.
+// ═══════════════════════════════════════════════════════════════════════════
+function scenario9() {
+  // ── Part A ──
+  resetIds();
+  const eng = new SimEngine();
+  eng.quotaScale = 200;   // 30 quota minutes burn in 9 simulated seconds
+  const proGw   = eng.addNode(mkNode('Pro-GW',   'android',  0,   0, 'Auto', 'Ops'));
+  const proLis  = eng.addNode(mkNode('Pro-Lis',  'ios',     40,  30, 'P2P',  'Ops'));
+  const free    = eng.addNode(mkNode('Free-T1',  'android', 60,   0, 'P2P',  'Alpha'));
+  const freeLis = eng.addNode(mkNode('Free-Lis', 'ios',     30, -40, 'P2P',  'Alpha'));
+  setNodeTier(free, 'FREE');
+  setNodeTier(freeLis, 'FREE');
+
+  const early = setNodeChannel(free, 'Ops');          // nothing heard over BLE yet → refused
+  warmUp(eng, 8000);
+  const detected = t2Detected(free, 'Ops');
+  const join = setNodeChannel(free, 'Ops');
+  const joinAt = eng.time;
+  const linksBefore = getLinksForNode(free, eng.nodes).length;
+
+  for (const n of eng.nodes) n.drpCount = 0;
+  eng.queueDrops = { S8: 0, S2: 0, MC: 0, '1M': 0 };
+  const tr = trackPlays(eng);
+  free.pttLatched = true;
+  proGw.pttLatched = true;
+
+  let evictAt = null, quotaNegative = false, errors = 0;
+  try {
+    eng.runFor(16000, (e, now) => {
+      if (evictAt === null && free.freeEvictions > 0) evictAt = now;
+      if (free.wanQuotaMinutes < 0) quotaNegative = true;
+    });
+  } catch (err) { errors++; console.error(err); }
+  const end = eng.time;
+  const ev = evictAt === null ? end : evictAt;
+
+  const opsHeardBefore = playsFrom(eng, tr, free, proGw, joinAt, ev) + playsFrom(eng, tr, free, proLis, joinAt, ev);
+  const opsHeardAfter  = playsFrom(eng, tr, free, proGw, ev, end) + playsFrom(eng, tr, free, proLis, ev, end);
+  const freeHeardOpsAfter = playsFrom(eng, tr, proGw, free, ev + 200, end);
+  const alphaAfter = deliveredFraction(eng, tr, free, [freeLis], ev + 200, end - 300);
+  const localDrops = eng.nodes.reduce((s, n) => s + n.drpCount, 0) + (eng.stats.bleHoldDrops || 0);
+  const linksAfter = getLinksForNode(free, eng.nodes).length;
+  const rejoin = setNodeChannel(free, 'Ops');
+  const burnS = evictAt === null ? null : (evictAt - joinAt) / 1000;
+
+  const a = checks([
+    ['refused before BLE detection', !early.ok],
+    ['PRO channel detected via STATUS', detected],
+    ['joined PRO channel on quota', join.ok],
+    ['heard on Ops before quota end', opsHeardBefore > 0],
+    ['evicted exactly once', free.freeEvictions === 1],
+    ['burn time ~9s (30min @200x)', burnS !== null && burnS >= 8.5 && burnS <= 10.5],
+    ['quota exactly 0, never negative', free.wanQuotaMinutes === 0 && !quotaNegative],
+    ['fell back to Alpha', free.channel === 'Alpha' && free.activeChannel === 'Alpha'],
+    ['WAN + BLE kept', !free.wanOff && !free.bleOff && hasWan(free) && inLiveKit(free, 'Alpha')],
+    ['BLE links kept', linksAfter === linksBefore && linksAfter > 0],
+    ['Ops no longer hears FREE', opsHeardAfter === 0],
+    ['FREE no longer hears Ops', freeHeardOpsAfter === 0],
+    ['local Alpha delivery >= 95%', alphaAfter >= 0.95],
+    ['no local packets dropped', localDrops === 0],
+    ['re-join refused at 0 quota', !rejoin.ok],
+    ['no dup / cross-channel plays', eng.dupPlays === 0 && eng.crossChannelPlays === 0],
+    ['no errors', errors === 0]
+  ]);
+
+  // ── Part B ──
+  resetIds();
+  const engB = new SimEngine();
+  engB.quotaScale = 200;  // any billing would show immediately
+  const proNo   = engB.addNode(mkNode('Pro-NoWAN',    'ios',        0, 0, 'P2P', 'Ops'));
+  const carrier = engB.addNode(mkNode('Free-Carrier', 'android',   50, 0, 'P2P', 'Alpha'));
+  const hq      = engB.addNode(mkNode('HQ-Ops',       'android', 5000, 0, 'GW',  'Ops'));
+  proNo.wanOff = true;
+  setNodeTier(carrier, 'FREE');
+  const quotaStart = carrier.wanQuotaMinutes;
+  const trB = trackPlays(engB);
+  proNo.pttLatched = true;
+  hq.pttLatched = true;
+  engB.runFor(30000);
+  const pKey = normName(proNo.name);
+  const proxy = carrier.proxies[pKey];
+  const upPct = deliveredFraction(engB, trB, proNo, [hq], 10000, 29700);
+  const downPct = deliveredFraction(engB, trB, hq, [proNo], 10000, 29700);
+  const carrierPlayedOps = trB.plays.filter(p => p.rx === carrier.id).length;
+  if (process.env.SIM_DEBUG) console.log('\n' + eng.logs.concat(engB.logs).join('\n'));
+
+  const b = checks([
+    ['proxy live on FREE carrier', !!(proxy && proxy.live) && !!(proNo.request && proNo.request.on)],
+    ['PRO voice reaches WAN >= 95%', upPct >= 0.95],
+    ['WAN voice reaches PRO >= 95%', downPct >= 0.95],
+    ['pings answered', (engB.stats.proxyPingsAnswered || 0) >= 1],
+    ['FREE carrier quota untouched', carrier.wanQuotaMinutes === quotaStart && quotaStart === FREE_WAN_MINUTES],
+    ['PRO unmetered', proNo.wanQuotaMinutes === null && hq.wanQuotaMinutes === null],
+    ['no quota charged at all', (engB.stats.quotaChargedMs || 0) === 0],
+    ['carrier silent on Ops', carrierPlayedOps === 0],
+    ['no dup / cross-channel plays', engB.dupPlays === 0 && engB.crossChannelPlays === 0]
+  ]);
+
+  const failed = a.failed.map(f => 'A:' + f).concat(b.failed.map(f => 'B:' + f));
+  return {
+    name: 'T2-via-T1 Quota Exhaustion + Unbilled Proxy',
+    nodes: eng.nodes.length + engB.nodes.length,
+    channels: 2,
+    result: failed.length === 0 ? 'PASS' : 'FAIL',
+    deliveryPct: (alphaAfter * 100).toFixed(1),
+    avgHops: eng.avgHops(),
+    queueDrops: localDrops,
+    loopCount: eng.loopCount + engB.loopCount,
+    extra: `A: burn=${burnS === null ? 'none' : burnS.toFixed(1) + 's'} quota=${free.wanQuotaMinutes} ch=${free.channel} ` +
+           `OpsRx(before/after)=${opsHeardBefore}/${opsHeardAfter} Alpha=${pct(alphaAfter)} drops=${localDrops} | ` +
+           `B: proxy=${proxy && proxy.live ? 'live' : 'none'} up=${pct(upPct)} down=${pct(downPct)} ` +
+           `pings=${engB.stats.proxyPingsAnswered || 0} quota(carrier)=${carrier.wanQuotaMinutes} charged=${engB.stats.quotaChargedMs || 0}ms` +
+           (failed.length ? ' | FAILED: ' + failed.join('; ') : '')
+  };
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  SCENARIO 10 — Android GW → P2P Rapid Flap
+//  An Android Auto node talking on CH_1 loses/regains WAN every 3 s. Each change is an in-place
+//  role switch (GW:And-Flap ↔ And-Flap, links kept). Neighbours hold both names in their peer
+//  tables for up to PEER_TTL; deduplicated participant counts must stay exact.
+// ═══════════════════════════════════════════════════════════════════════════
+function scenario10() {
+  resetIds();
+  const eng = new SimEngine();
+  const flap = eng.addNode(mkNode('And-Flap', 'android',   0,   0, 'Auto', 'CH_1'));
+  const l1   = eng.addNode(mkNode('iOS-L1',   'ios',      60,   0, 'P2P',  'CH_1'));
+  const l2   = eng.addNode(mkNode('iOS-L2',   'ios',       0,  60, 'P2P',  'CH_1'));
+  const l3   = eng.addNode(mkNode('And-L3',   'android', -60,   0, 'P2P',  'CH_1'));
+  const l4   = eng.addNode(mkNode('And-L4',   'android',   0, -60, 'P2P',  'CH_1'));
+  const listeners = [l1, l2, l3, l4];
+  const TRUTH = eng.nodes.length;
+
+  flap.pttLatched = true;
+  warmUp(eng, 8000);
+  for (const n of eng.nodes) n.drpCount = 0;
+  const tr = trackPlays(eng);
+  const start = eng.time;
+  const switchesBefore = flap.roleSwitches;
+  const linksBefore = getLinksForNode(flap, eng.nodes).length;
+
+  let samples = 0, wrong = 0, maxRaw = 0, selfGhost = 0, linkChanges = 0, stateErrors = 0, aliasDoubles = 0;
+  const aliasBefore = eng.stats.peerAliasReplaced || 0;
+  const wrongDetail = [];
+  const sampler = (e, now) => {
+    if (Math.round(now) % 100 !== 0) return;
+    samples++;
+    for (const o of e.nodes) {
+      const v = channelView(o, 'CH_1');
+      if (v.names.length !== TRUTH) { wrong++; if (wrongDetail.length < 3) wrongDetail.push(o.name + '=' + v.names.join(',')); }
+      if (v.raw > maxRaw) maxRaw = v.raw;
+      if (o !== flap && o.peers['GW:' + flap.name] && o.peers[flap.name]) aliasDoubles++;
+    }
+    for (const k in flap.peers) if (normName(bareName(k)) === normName(flap.name)) selfGhost++;
+    if (getLinksForNode(flap, e.nodes).length !== linksBefore) linkChanges++;
+  };
+
+  const FLAPS = 10;
+  for (let i = 0; i < FLAPS; i++) {
+    flap.wanOff = !flap.wanOff;
+    eng.runFor(3000, sampler);
+    const expectGW = !flap.wanOff;
+    if (flap.isGW !== expectGW) stateErrors++;
+  }
+  const end = eng.time;
+  const switches = flap.roleSwitches - switchesBefore;
+  const delivery = deliveredFraction(eng, tr, flap, listeners, start, end - 300);
+  const drops = eng.nodes.reduce((s, n) => s + n.drpCount, 0);
+
+  const c = checks([
+    ['one role switch per WAN change', switches === FLAPS],
+    ['role matches WAN after each period', stateErrors === 0],
+    ['exact deduplicated counts', wrong === 0 && samples > 0],
+    ['roster/peer overlap folded (raw > truth)', maxRaw > TRUTH],
+    ['peer alias replaced, never doubled', aliasDoubles === 0 && (eng.stats.peerAliasReplaced || 0) > aliasBefore],
+    ['no self entry after switch', selfGhost === 0],
+    ['BLE links never torn down', linkChanges === 0],
+    ['local delivery >= 95%', delivery >= 0.95],
+    ['no queue drops', drops === 0],
+    ['no dup plays / loops', eng.dupPlays === 0 && eng.loopCount === 0]
+  ]);
+
+  return {
+    name: 'Android GW→P2P Rapid Flap (3 s)',
+    nodes: eng.nodes.length,
+    channels: 1,
+    result: c.pass ? 'PASS' : 'FAIL',
+    deliveryPct: (delivery * 100).toFixed(1),
+    avgHops: eng.avgHops(),
+    queueDrops: drops,
+    loopCount: eng.loopCount,
+    extra: `flaps=${FLAPS} switches=${switches} radioRestarts=${eng.stats.radioRestarts || 0} | count samples=${samples * TRUTH} ` +
+           `wrong=${wrong} truth=${TRUTH} rawMax=${maxRaw} (overlap folded) | aliasReplaced=${(eng.stats.peerAliasReplaced || 0) - aliasBefore} ` +
+           `aliasDoubles=${aliasDoubles} selfGhost=${selfGhost} linkChanges=${linkChanges}` +
+           (c.failed.length ? ' | FAILED: ' + c.failed.join('; ') + (wrongDetail.length ? ' [' + wrongDetail.join(' / ') + ']' : '') : '')
+  };
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  SCENARIO 11 — iOS Background Suspension Bridge
+//  Two isolated iOS↔iOS clusters (Wi-Fi/MC off, BLE 1M only) joined by one iOS bridge.
+//  The bridge is suspended for 4 s (neighbours buffer per-link BLE queues, capped, drop-oldest),
+//  then wakes. Queues must drain at once, without flood loops or double plays.
+// ═══════════════════════════════════════════════════════════════════════════
+function scenario11() {
+  resetIds();
+  const eng = new SimEngine();
+  const L = [
+    eng.addNode(mkNode('L1', 'ios',   0,  0, 'P2P', 'CH_1')),
+    eng.addNode(mkNode('L2', 'ios',   0, 40, 'P2P', 'CH_1')),
+    eng.addNode(mkNode('L3', 'ios',  30, 20, 'P2P', 'CH_1'))
+  ];
+  const B = eng.addNode(mkNode('iOS-Bridge', 'ios', 95, 20, 'P2P', 'CH_1'));
+  const R = [
+    eng.addNode(mkNode('R1', 'ios', 190,  0, 'P2P', 'CH_1')),
+    eng.addNode(mkNode('R2', 'ios', 190, 40, 'P2P', 'CH_1')),
+    eng.addNode(mkNode('R3', 'ios', 160, 20, 'P2P', 'CH_1'))
+  ];
+  for (const n of eng.nodes) n.mcOff = true;   // BLE 1M only → clusters cannot see each other
+  const isolated = L.every(l => R.every(r => !getLinkInfo(l, r)));
+  L[0].pttLatched = true;
+  R[0].pttLatched = true;
+
+  warmUp(eng, 6000);
+  const tr = trackPlays(eng);
+  const t0 = eng.time;
+  eng.runFor(3000);
+  const t1 = eng.time;
+  const baseCross = (deliveredFraction(eng, tr, L[0], R, t0, t1 - 300) + deliveredFraction(eng, tr, R[0], L, t0, t1 - 300)) / 2;
+  let basePeak = 0;
+  eng.runFor(1000, e => { basePeak = Math.max(basePeak, e.inFlight.length); });
+
+  // Suspend
+  const tS = eng.time;
+  setSuspended(B, true);
+  let maxHeld = 0;
+  eng.runFor(4000, e => { maxHeld = Math.max(maxHeld, heldDepth(e)); });
+  const tW = eng.time;
+  const crossDuring = deliveredFraction(eng, tr, L[0], R, tS + 300, tW) + deliveredFraction(eng, tr, R[0], L, tS + 300, tW);
+  const heldBeforeWake = heldDepth(eng);
+  const heldTotal = eng.stats.bleHeld || 0;
+
+  const dropsBeforeWake = eng.nodes.reduce((s, n) => s + n.drpCount, 0);
+  // Wake
+  setSuspended(B, false);
+  const heldAfterWake = heldDepth(eng);
+  let wakePeak = 0, heldLater = 0;
+  eng.runFor(1000, e => { wakePeak = Math.max(wakePeak, e.inFlight.length); heldLater = Math.max(heldLater, heldDepth(e)); });
+  // The drained backlog arrives as one burst; per-talker jitter buffers trim its oldest (stale) frames.
+  const burstTrim = eng.nodes.reduce((s, n) => s + n.drpCount, 0) - dropsBeforeWake;
+  eng.runFor(2500);
+  const dropsAfterBurst = eng.nodes.reduce((s, n) => s + n.drpCount, 0) - dropsBeforeWake - burstTrim;
+  const tE = eng.time;
+  const afterCross = (deliveredFraction(eng, tr, L[0], R, tW + 500, tE - 300) + deliveredFraction(eng, tr, R[0], L, tW + 500, tE - 300)) / 2;
+  const drained = eng.stats.bleHoldDrained || 0;
+  const cap = BLE_TXQ_MAX.ios;
+  const maxDepth = eng.stats.bleHoldMaxDepth || 0;
+
+  const c = checks([
+    ['clusters isolated except via bridge', isolated],
+    ['baseline cross-cluster >= 90%', baseCross >= 0.9],
+    ['nothing crosses while suspended', crossDuring === 0],
+    ['queues buffered while suspended', heldBeforeWake > 0],
+    ['per-link queue never above cap', maxDepth <= cap],
+    ['queues drained on wake', heldAfterWake === 0 && heldLater === 0 && drained === heldBeforeWake],
+    ['no flood loops', eng.loopCount === 0],
+    ['no double plays', eng.dupPlays === 0],
+    ['no flood storm after wake', wakePeak <= basePeak * 2 + drained],
+    ['no queue drops before wake', dropsBeforeWake === 0],
+    ['backlog trim confined to wake burst', dropsAfterBurst === 0],
+    ['cross-cluster recovers >= 90%', afterCross >= 0.9]
+  ]);
+
+  return {
+    name: 'iOS Background Suspension Bridge',
+    nodes: eng.nodes.length,
+    channels: 1,
+    result: c.pass ? 'PASS' : 'FAIL',
+    deliveryPct: (afterCross * 100).toFixed(1),
+    avgHops: eng.avgHops(),
+    queueDrops: eng.nodes.reduce((s, n) => s + n.drpCount, 0),
+    loopCount: eng.loopCount,
+    extra: `base=${pct(baseCross)} suspended→cross=${crossDuring} held=${heldBeforeWake} (max ${maxDepth}/${cap} per link, ` +
+           `${eng.stats.bleHoldDrops || 0} oldest dropped of ${heldTotal}) | wake: drained=${drained} left=${heldLater} ` +
+           `inFlight peak ${wakePeak} vs base ${basePeak} | burst trimmed ${burstTrim} stale frames (drop-oldest), ` +
+           `0 before wake, ${dropsAfterBurst} after burst | after=${pct(afterCross)}` +
+           (c.failed.length ? ' | FAILED: ' + c.failed.join('; ') : '')
+  };
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  SCENARIO 12 — Offline Channel PIN & WAN Reconcile
+//  PRO users without WAN join PIN-protected "Ops" (and open "Logistics") through a FREE carrier's
+//  WAN (T2-via-T1). A wrong PIN is refused with 403 and not retried. Then WAN returns: proxies
+//  close, users join LiveKit directly, and participant lists never show a user twice.
+// ═══════════════════════════════════════════════════════════════════════════
+function scenario12() {
+  resetIds();
+  const eng = new SimEngine();
+  eng.channelPins = { Ops: '4321' };
+  const hqOps   = eng.addNode(mkNode('HQ-Ops',     'android', 5000,   0, 'GW',   'Ops'));
+  const hqLog   = eng.addNode(mkNode('HQ-Log',     'android', 9000,   0, 'GW',   'Logistics'));
+  const carrier = eng.addNode(mkNode('T1-Carrier', 'android',   50,   0, 'P2P',  'Alpha'));
+  const alphaL  = eng.addNode(mkNode('Alpha-Lis',  'ios',       40, -50, 'P2P',  'Alpha'));
+  const pA      = eng.addNode(mkNode('P-A',        'ios',        0,   0, 'Auto', 'Ops'));
+  const pC      = eng.addNode(mkNode('P-C',        'ios',       20,  60, 'Auto', 'Ops'));
+  const pD      = eng.addNode(mkNode('P-D',        'android',   90,  20, 'Auto', 'Logistics'));
+  hqOps.pins.Ops = '4321';
+  pA.pins.Ops = '4321';
+  pC.pins.Ops = '0000';                       // wrong PIN
+  setNodeTier(carrier, 'FREE');
+  setNodeTier(alphaL, 'FREE');
+  alphaL.wanOff = true;                       // BLE-only FREE device
+  for (const n of [pA, pC, pD]) n.wanOff = true;
+  for (const n of [hqOps, hqLog, pA, carrier]) n.pttLatched = true;
+  const tr = trackPlays(eng);
+
+  // ── Phase 1: offline, proxied ──
+  let ghostSamples = 0, maxRoomRaw = 0, viewSamples = 0;
+  const viewCheck = (e, now) => {
+    if (Math.round(now) % 100 !== 0) return;
+    const room = roomIdentities(e, 'Ops');
+    maxRoomRaw = Math.max(maxRoomRaw, room.length);
+    const v = channelView(hqOps, 'Ops');
+    const truth = mergeNames([room.map(displayIdentity)]).length;
+    viewSamples++;
+    if (v.names.length !== truth) ghostSamples++;
+  };
+  eng.runFor(25000, viewCheck);
+  const t1 = eng.time;
+  const proxA = carrier.proxies[normName('P-A')], proxD = carrier.proxies[normName('P-D')];
+  const proxC = carrier.proxies[normName('P-C')];
+  const refused403 = eng.stats.proxyRefused_403 || 0;
+  const pCBlocked = pC.request === null && pC.askBlockedUntil > eng.time;
+  const p1Up = deliveredFraction(eng, tr, pA, [hqOps], 12000, t1 - 300);
+  const p1Down = deliveredFraction(eng, tr, hqOps, [pA], 12000, t1 - 300);
+  const p1Log = deliveredFraction(eng, tr, hqLog, [pD], 12000, t1 - 300);
+  const pCHeardHqViaMesh = playsFrom(eng, tr, hqOps, pC, 0, t1);
+  const opsRoomP1 = roomIdentities(eng, 'Ops').slice().sort().join(',');
+  const quotaP1 = carrier.wanQuotaMinutes;
+
+  // ── Phase 2: WAN comes back ──
+  for (const n of [pA, pC, pD]) n.wanOff = false;
+  const t2 = eng.time;
+  // Handover of P-A from proxy-P-A to its own LiveKit identity: overlap (both) or gap (neither)?
+  let overlapMs = 0, gapMs = 0, gapRun = 0, longestGap = 0;
+  eng.runFor(12000, (e, now) => {
+    viewCheck(e, now);
+    const room = roomIdentities(e, 'Ops');
+    const direct = room.includes('P-A'), viaProxy = room.includes('proxy-P-A');
+    if (direct && viaProxy) overlapMs += STEP_MS;
+    if (!direct && !viaProxy) { gapMs += STEP_MS; gapRun += STEP_MS; longestGap = Math.max(longestGap, gapRun); }
+    else gapRun = 0;
+  });
+  const t3 = eng.time;
+  const opsRoom = roomIdentities(eng, 'Ops').slice().sort().join(',');
+  const logRoom = roomIdentities(eng, 'Logistics').slice().sort().join(',');
+  const anyProxyLeft = Object.keys(carrier.proxies).length;
+  const p2Up = deliveredFraction(eng, tr, pA, [hqOps], t2 + 3000, t3 - 300);
+  const p2Down = deliveredFraction(eng, tr, hqOps, [pA], t2 + 3000, t3 - 300);
+  const p2Log = deliveredFraction(eng, tr, hqLog, [pD], t2 + 3000, t3 - 300);
+
+  const c = checks([
+    ['P-A carried (Ops, PIN ok)', !!(proxA && proxA.live)],
+    ['P-D carried (Logistics)', !!(proxD && proxD.live)],
+    ['wrong PIN refused 403, not retried', !proxC && refused403 === 1 && pCBlocked],
+    ['proxied Ops up/down >= 90%', p1Up >= 0.9 && p1Down >= 0.9],
+    ['proxied Logistics >= 90%', p1Log >= 0.9],
+    ['Ops room shows proxy identity', opsRoomP1 === 'HQ-Ops,proxy-P-A'],
+    ['carrier quota untouched', quotaP1 === FREE_WAN_MINUTES && carrier.wanQuotaMinutes === FREE_WAN_MINUTES],
+    ['proxies closed after WAN returns', anyProxyLeft === 0 && pA.request === null && pD.request === null],
+    ['rooms reconciled (no proxy- left)', opsRoom === 'HQ-Ops,P-A' && logRoom === 'HQ-Log,P-D'],
+    ['wrong PIN stays out of Ops room', !inLiveKit(pC, 'Ops')],
+    ['direct WAN Ops/Logistics >= 90%', p2Up >= 0.9 && p2Down >= 0.9 && p2Log >= 0.9],
+    ['participant list never doubled', ghostSamples === 0 && viewSamples > 0],
+    ['channel isolation (no cross-channel plays)', eng.crossChannelPlays === 0],
+    ['no dup plays', eng.dupPlays === 0]
+  ]);
+
+  return {
+    name: 'Offline Channel PIN & WAN Reconcile',
+    nodes: eng.nodes.length,
+    channels: 3,
+    result: c.pass ? 'PASS' : 'FAIL',
+    deliveryPct: (Math.min(p2Up, p2Down, p2Log) * 100).toFixed(1),
+    avgHops: eng.avgHops(),
+    queueDrops: eng.nodes.reduce((s, n) => s + n.drpCount, 0),
+    loopCount: eng.loopCount,
+    extra: `P1 rooms Ops=[${opsRoomP1}] up=${pct(p1Up)} down=${pct(p1Down)} log=${pct(p1Log)} 403s=${refused403} | ` +
+           `P2 Ops=[${opsRoom}] Log=[${logRoom}] proxiesLeft=${anyProxyLeft} up=${pct(p2Up)} down=${pct(p2Down)} | ` +
+           `room raw max=${maxRoomRaw} doubled=${ghostSamples}/${viewSamples} crossCh=${eng.crossChannelPlays} | ` +
+           `handover P-A: overlap=${overlapMs}ms gap=${longestGap}ms | ` +
+           `NOTE wrong-PIN P-C still heard ${pCHeardHqViaMesh} HQ-Ops frames over BLE (PIN gates WAN join only)` +
+           (c.failed.length ? ' | FAILED: ' + c.failed.join('; ') : '')
+  };
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  SCENARIO 13 — Multi-Talker 8 kHz Jitter + 3-Hop BLE
+//  4 simultaneous talkers (2 iOS @8 kHz native, 2 Android resampled 16→8 kHz) along a chain that is
+//  3 BLE hops from gateway GW-A to iOS-3 (4 to the Android tail). GW-B shares WAN with GW-A, so
+//  GW-A's voice reaches it over LiveKit and BLE (echo suppression).
+// ═══════════════════════════════════════════════════════════════════════════
+function scenario13() {
+  resetIds();
+  const eng = new SimEngine();
+  const gwA = eng.addNode(mkNode('GW-A',  'android',   0,  0, 'GW',  'CH_1'));
+  const gwB = eng.addNode(mkNode('GW-B',  'android', -50,  0, 'GW',  'CH_1'));
+  const i1  = eng.addNode(mkNode('iOS-1', 'ios',      95,  0, 'P2P', 'CH_1'));
+  const i2  = eng.addNode(mkNode('iOS-2', 'ios',     190,  0, 'P2P', 'CH_1'));
+  const i3  = eng.addNode(mkNode('iOS-3', 'ios',     285,  0, 'P2P', 'CH_1'));
+  const aT  = eng.addNode(mkNode('And-T', 'android', 330, 60, 'P2P', 'CH_1'));
+  for (const n of [i1, i2, i3]) n.mcOff = true;   // BLE 1M chain
+  const chainOk = !getLinkInfo(gwA, i2) && !getLinkInfo(i1, i3) && !getLinkInfo(gwA, aT) &&
+                  !getLinkInfo(gwB, i1) && !!getLinkInfo(gwA, i1) && !!getLinkInfo(i2, i3) && !!getLinkInfo(i3, aT);
+
+  warmUp(eng, 8000);
+  const hopsI3 = i3.gwHops;
+  for (const n of eng.nodes) { n.drpCount = 0; n.rxEchoCount = 0; }
+  eng.queueDrops = { S8: 0, S2: 0, MC: 0, '1M': 0 };
+  eng.stats.maxTalkerQ = 0;
+  const talkers = [gwA, i1, i3, aT];
+  for (const t of talkers) t.pttLatched = true;
+  const tr = trackPlays(eng);
+  const t0 = eng.time;
+  eng.runFor(6000);
+  const t1 = eng.time;
+
+  const perTalker = talkers.map(t => ({
+    name: t.name, plat: t.platform,
+    pct: deliveredFraction(eng, tr, t, eng.nodes.filter(n => n !== t), t0 + 200, t1 - 300)
+  }));
+  const minPct = Math.min(...perTalker.map(p => p.pct));
+  const drops = eng.nodes.reduce((s, n) => s + n.drpCount, 0);
+  const resampled = tr.plays.filter(p => { const s = eng.voiceSent[p.pid]; const n = s && eng.getNodeById(s.senderId); return n && n.platform === 'android'; }).length;
+  const native8k = tr.plays.filter(p => { const s = eng.voiceSent[p.pid]; const n = s && eng.getNodeById(s.senderId); return n && n.platform === 'ios'; }).length;
+
+  const c = checks([
+    ['3-hop BLE chain topology', chainOk && hopsI3 === 3],
+    ['all talkers >= 95% to every listener', minPct >= 0.95],
+    ['per-talker jitter buffers: no overflow', drops === 0 && (eng.stats.maxTalkerQ || 0) < LINK_Q_MAX],
+    ['GW echo suppression active', gwB.rxEchoCount > 0],
+    ['all frames 8 kHz / 160 samples', (eng.stats.badFrames || 0) === 0 && resampled > 0 && native8k > 0],
+    ['no dup plays / loops', eng.dupPlays === 0 && eng.loopCount === 0]
+  ]);
+
+  return {
+    name: 'Multi-Talker 8 kHz Jitter + 3-Hop BLE',
+    nodes: eng.nodes.length,
+    channels: 1,
+    result: c.pass ? 'PASS' : 'FAIL',
+    deliveryPct: (minPct * 100).toFixed(1),
+    avgHops: eng.avgHops(),
+    queueDrops: drops,
+    loopCount: eng.loopCount,
+    extra: perTalker.map(p => `${p.name}(${p.plat})=${pct(p.pct)}`).join(' ') +
+           ` | iOS-3 hops=${hopsI3} maxTalkerQ=${eng.stats.maxTalkerQ || 0}/${LINK_Q_MAX} echo(GW-B)=${gwB.rxEchoCount} ` +
+           `frames 8k: ios=${native8k} android(resampled)=${resampled} bad=${eng.stats.badFrames || 0}` +
+           (c.failed.length ? ' | FAILED: ' + c.failed.join('; ') : '')
+  };
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 //  RESULTS PRINTER
 // ═══════════════════════════════════════════════════════════════════════════
 function pad(s, n, right) {
@@ -1130,7 +2329,11 @@ function printResults(results) {
       pad(r.loopCount, 6) + '│' +
       pad(icon + ' ' + r.result, 7) + ' ║';
     console.log(row);
-    console.log('║   ' + pad(r.extra, W - 3, true) + '║');
+    // Wrap long detail lines instead of truncating them
+    const extra = '' + r.extra;
+    for (let i = 0; i < extra.length || i === 0; i += W - 3) {
+      console.log('║   ' + pad(extra.slice(i, i + W - 3), W - 3, true) + '║');
+    }
     if (r.convergenceLog) {
       for (const c of r.convergenceLog) {
         console.log('║     ' + pad(`${c.step}: converge=${c.convergenceMs}ms delivery=${c.deliveryPct}%`, W - 5, true) + '║');
@@ -1255,14 +2458,35 @@ function printRecommendations(results) {
     console.log('   ' + (sc8.extra || ''));
   }
 
-  console.log('\n9. General observations:');
-  const allPass = results.every(r => r.result !== 'FAIL');
+  const newOnes = [
+    ['9. T2-via-T1 quota + unbilled proxy (WanBridge.ts / useWanQuota.ts):', results[8]],
+    ['10. Android GW→P2P rapid flap (useMeshRelay.ts / MeshNearbyModule.kt role switch):', results[9]],
+    ['11. iOS background suspension bridge (MeshNearbyModule.swift txQueues):', results[10]],
+    ['12. Offline channel PIN + WAN reconcile (WanBridge.ts proxy / participants.ts):', results[11]],
+    ['13. Multi-talker 8 kHz jitter + 3-hop BLE (per-talker queues / echo suppression):', results[12]]
+  ];
+  for (const [title, r] of newOnes) {
+    if (!r) continue;
+    console.log('\n' + title);
+    console.log('   ' + (r.result === 'PASS' ? '✓ ' : '✗ ') + r.result + ' — ' + r.extra);
+  }
+  const sc12 = results[11];
+  if (sc12 && /PIN gates WAN join only/.test(sc12.extra)) {
+    const m = sc12.extra.match(/P-C still heard (\d+)/);
+    if (m && +m[1] > 0) {
+      console.log('   ⚠ A channel PIN only protects the LiveKit join. A mesh device tuned to the same channel name');
+      console.log('     without the PIN still plays WAN voice that a carrier/gateway floods into BLE (' + m[1] + ' frames).');
+    }
+  }
+
+  console.log('\n14. General observations:');
+  const allPass = results.every(r => !r || r.result !== 'FAIL');
   if (allPass) {
     console.log('   ✓ All scenarios passed. Protocol is robust across density extremes.');
     console.log('   • maxTTL=8 upgrade is safe and extends reach by 3 additional hops over prior maxTTL=5.');
     console.log('   • Auto-mode GW demotion correctly prevents count-to-infinity loops.');
   } else {
-    const failed = results.filter(r => r.result === 'FAIL').map(r => r.name);
+    const failed = results.filter(r => r && r.result === 'FAIL').map(r => r.name);
     console.log('   ✗ FAILED scenarios: ' + failed.join(', '));
   }
   console.log('');
@@ -1276,36 +2500,49 @@ console.log('║  ProxChat Mesh Simulator — Stress-Test Suite                 
 console.log('║  Per-Talker Jitter Buffers / GW-P2P Switching / BLE Auth     ║');
 console.log('║  32-Device / 8-Channel / maxTTL=8                            ║');
 console.log('╚══════════════════════════════════════════════════════════════╝');
-console.log('  Running 8 scenarios (headless simulation)...\n');
+const SCENARIOS = [
+  ['Rolling Auto WAN Loss & Recovery', scenario1],
+  ['High-Density Room (32 dev, 8 ch)', scenario2],
+  ['Large-Area Sparse Terrain', scenario3],
+  ['Max Hop Boundary (maxTTL=8)', scenario4],
+  ['iOS Lock-Screen MC→BLE Failover', scenario5],
+  ['Cascading Radio Chaos Failover', scenario6],
+  ['BLE Auth Proxy + Multi-Talker + Echo Suppression', scenario7],
+  ['Adjacent iOS↔iOS P2P delivery (regression)', scenario8],
+  ['T2-via-T1 Quota Exhaustion + Unbilled Proxy', scenario9],
+  ['Android GW→P2P Rapid Flap', scenario10],
+  ['iOS Background Suspension Bridge', scenario11],
+  ['Offline Channel PIN & WAN Reconcile', scenario12],
+  ['Multi-Talker 8 kHz Jitter + 3-Hop BLE', scenario13]
+];
+
+// Optional filter: node stress-test.js 9 10   (runs only those scenario numbers)
+const only = process.argv.slice(2).map(Number).filter(n => n >= 1 && n <= SCENARIOS.length);
+const total = SCENARIOS.length;
+console.log(`  Running ${only.length || total} of ${total} scenarios (headless simulation)...\n`);
 
 const t0 = Date.now();
-
 const results = [];
-process.stdout.write('  [1/8] Rolling Auto WAN Loss & Recovery... ');
-results.push(scenario1()); console.log(results[0].result);
-
-process.stdout.write('  [2/8] High-Density Room (32 dev, 8 ch)... ');
-results.push(scenario2()); console.log(results[1].result);
-
-process.stdout.write('  [3/8] Large-Area Sparse Terrain... ');
-results.push(scenario3()); console.log(results[2].result);
-
-process.stdout.write('  [4/8] Max Hop Boundary (maxTTL=8)... ');
-results.push(scenario4()); console.log(results[3].result);
-
-process.stdout.write('  [5/8] iOS Lock-Screen MC→BLE Failover... ');
-results.push(scenario5()); console.log(results[4].result);
-
-process.stdout.write('  [6/8] Cascading Radio Chaos Failover... ');
-results.push(scenario6()); console.log(results[5].result);
-
-process.stdout.write('  [7/8] BLE Auth Proxy + Multi-Talker + Echo Suppression... ');
-results.push(scenario7()); console.log(results[6].result);
-
-process.stdout.write('  [8/8] Adjacent iOS↔iOS P2P delivery (regression)... ');
-results.push(scenario8()); console.log(results[7].result);
+SCENARIOS.forEach(([label, fn], i) => {
+  if (only.length && !only.includes(i + 1)) { results.push(null); return; }
+  process.stdout.write(`  [${i + 1}/${total}] ${label}... `);
+  let r;
+  try {
+    r = fn();
+  } catch (err) {
+    r = { name: label, nodes: 0, channels: 0, result: 'FAIL', deliveryPct: '0.0', avgHops: 'N/A',
+          queueDrops: 0, loopCount: 0, extra: 'EXCEPTION: ' + (err && err.stack ? err.stack.split('\n')[0] : err) };
+  }
+  results.push(r);
+  console.log(r.result);
+});
 
 console.log(`\n  All scenarios completed in ${Date.now() - t0}ms real time.\n`);
 
-printResults(results);
-printRecommendations(results);
+const ran = results.filter(Boolean);
+printResults(ran);
+if (!only.length) printRecommendations(results);
+const failedCount = ran.filter(r => r.result === 'FAIL').length;
+console.log(`  Summary: ${ran.filter(r => r.result === 'PASS').length} PASS, ` +
+            `${ran.filter(r => r.result === 'WARN').length} WARN, ${failedCount} FAIL (of ${ran.length}).\n`);
+process.exitCode = failedCount > 0 ? 1 : 0;
