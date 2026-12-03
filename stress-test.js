@@ -57,6 +57,25 @@ var CAPTURE_RATE = { ios: 8000, android: 16000 };  // Android resamples its capt
 var WIRE_MAX_CHARS = 24;
 var FLAG_GW = 1;                    // packet header flags (MeshNearbyModule.kt)
 var FLAG_WAN = 2;                   // frame injected from LiveKit: always flooded, never a radio neighbour
+var FLAG_NO_WAN = 4;                // talker is in its own LiveKit room: gateways must not bridge it again
+var FLAG_FLOOD = 8;                 // talker rides a T2-via-T1 proxy: always flooded, carrier uplinks it
+var LIVEKIT_CONNECT_MS = 900;       // POST /token + room.connect until RoomEvent Connected
+var HANDOFF_RETRY_MS = 10000;       // WAN back but room not connected: stay on the proxy, ask again this often
+
+// BLE channel PIN tag (Client src/mesh/pinTag.ts): 32-bit FNV-1a of "channel:pin", 0 = no PIN.
+// On the wire PIN-channel voice is type 0x04 (0x02 + 4-byte tag); the sim carries it as pkt.tag.
+function pinTag(channel, pin) {
+  var p = String(pin == null ? '' : pin).trim();
+  if (!p) return 0;
+  var s = normName(channel) + ':' + p, h = 0x811c9dc5;
+  for (var i = 0; i < s.length; i++) {
+    var c = s.charCodeAt(i);
+    var bytes = c < 0x80 ? [c] : c < 0x800 ? [0xc0 | (c >> 6), 0x80 | (c & 63)]
+              : [0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63)];
+    for (var j = 0; j < bytes.length; j++) h = Math.imul(h ^ bytes[j], 0x01000193) >>> 0;
+  }
+  return h === 0 ? 1 : h;
+}
 
 function normName(s) { return String(s == null ? '' : s).trim().toLowerCase(); }
 function bareName(s) { return String(s == null ? '' : s).replace(/^(GW|P2P):/, ''); }
@@ -136,12 +155,47 @@ function channelAllowed(n, ch) {
   if (n.tier === 'FREE') return isFreeChannel(ch) || t2Admitted(n, ch);
   return true;
 }
-// LiveKit room membership. PRO joins as a gateway (P2P-mode PRO models offline_p2p, as before);
-// FREE always has WAN access on the channels its tier allows (rule 1).
-function inLiveKit(n, ch) {
-  if (!hasWan(n) || !sameChannel(n.activeChannel, ch)) return false;
-  if (!channelAllowed(n, ch) || !pinOk(n, ch)) return false;
+// Would this node hold a LiveKit room for its active channel? PRO joins as a gateway (P2P-mode PRO models
+// offline_p2p, as before); FREE always has WAN access on the channels its tier allows (rule 1).
+function lkEligible(n) {
+  var ch = n.activeChannel;
+  if (!ch || !hasWan(n) || !channelAllowed(n, ch) || !pinOk(n, ch)) return false;
   return n.tier === 'FREE' || n.isGW;
+}
+// Room connection state, advanced every tick: a room counts only once connected (RoomEvent Connected),
+// LIVEKIT_CONNECT_MS after the node became eligible. n.lkBlocked simulates a stalled connection.
+function lkTick(n, now) {
+  var want = lkEligible(n) ? normName(n.activeChannel) : '';
+  if (want !== n.lkCh) { n.lkCh = want; n.lkAt = want ? (n.lkBlocked ? Infinity : now + LIVEKIT_CONNECT_MS) : 0; }
+  else if (want && n.lkAt === Infinity && !n.lkBlocked) n.lkAt = now + LIVEKIT_CONNECT_MS;
+  else if (want && n.lkBlocked && n.lkAt > now) n.lkAt = Infinity;
+}
+function inLiveKit(n, ch) {
+  return !!n.lkCh && n.lkCh === normName(ch) && sameChannel(n.activeChannel, ch) && lkEligible(n) && envNow(n) >= n.lkAt;
+}
+// Our PIN tag for a channel: our own membership decides (also "no PIN"); otherwise a channel we carry uses
+// the PIN the server accepted for that proxy.
+function meshPinTag(n, ch) {
+  if (sameChannel(n.channel, ch)) return pinTag(ch, lookupCi(n.pins, ch));
+  for (var k in n.proxies) {
+    var p = n.proxies[k];
+    if (p.live && sameChannel(p.channel, ch)) return pinTag(ch, p.pin);
+  }
+  return 0;
+}
+// Receive-side PIN gate: the frame's tag must equal ours, so no PIN or a wrong PIN hears nothing.
+function pinRejects(n, pkt) {
+  if ((pkt.tag || 0) === meshPinTag(n, pkt.ch)) return false;
+  n.rxPinDropCount = (n.rxPinDropCount || 0) + 1;
+  bump(n.engine, 'pinDropped');
+  return true;
+}
+// Native sendVoiceFrame: PIN tag of our channel + txFlags (noWan while our own room is live, flood on a proxy)
+function decorateVoice(n, pkt) {
+  pkt.tag = meshPinTag(n, n.activeChannel);
+  if (n.request && n.request.on) pkt.flags |= FLAG_FLOOD;
+  if (inLiveKit(n, n.activeChannel)) pkt.flags |= FLAG_NO_WAN;
+  return pkt;
 }
 function liveProxies(n) {
   var out = [];
@@ -198,7 +252,12 @@ function initTierState(n) {
   n.quotaAt = 0;
   n.bleHold = {};
   n.rxWanCount = 0;
+  n.rxPinDropCount = 0;
   n.freeEvictions = 0;
+  n.lkCh = '';
+  n.lkAt = 0;
+  n.lkBlocked = false;
+  n.handoff = null;
   n._roleInit = false;
   n._lastEp = '';
   n._autoGwPromoteAt = 0;
@@ -316,13 +375,15 @@ function bridgeTick(n) {
       if (n.wanQuotaMinutes <= 0) { n.wanQuotaMinutes = 0; evictFree(n, 'daily WAN quota used up'); }
     }
   }
-  var needed = needsProxy(n);
-  sendStatus(n, now, needed);
-  manageRequest(n, now, needed);
+  var need = proxyNeed(n);
+  sendStatus(n, now, need);
+  manageRequest(n, now, need);
   checkProxies(n, now);
 }
-function sendStatus(n, now, needed) {
-  var body = { type: 'STATUS', tier: n.tier.toLowerCase(), wan: hasWan(n), needsWanProxy: needed, activeChannel: n.activeChannel };
+function sendStatus(n, now, need) {
+  // While a proxy still carries us we do not offer to carry others, and the carrier keeps carrying us.
+  var body = { type: 'STATUS', tier: n.tier.toLowerCase(), wan: hasWan(n) && need !== 'keep',
+               needsWanProxy: need !== 'none', activeChannel: n.activeChannel };
   var sig = JSON.stringify(body);
   if (sig === n.statusSig && now - n.statusAt < STATUS_MS) return;
   n.statusSig = sig;
@@ -331,31 +392,68 @@ function sendStatus(n, now, needed) {
 }
 
 // ─── PRO without WAN: find a carrier (T2-via-T1) ───
-function needsProxy(n) {
-  if (n.tier !== 'PRO' || hasWan(n) || n.isGW || !n.activeChannel || isFreeChannel(n.activeChannel)) return false;
+// 'ask': find a carrier. 'keep': WAN is back, hold the working proxy until our own room is connected
+// (make-before-break). The proxy goes only once inLiveKit (RoomEvent Connected).
+function proxyNeed(n) {
+  if (n.tier !== 'PRO' || !n.activeChannel || isFreeChannel(n.activeChannel)) return 'none';
+  if (inLiveKit(n, n.activeChannel)) return 'none';
+  if (hasWan(n) || n.isGW) {
+    var r = n.request;
+    // Keep until Connected. (sim only: a P2P-mode PRO never joins LiveKit, so there is nothing to wait for;
+    // an Auto/GW-mode PRO joins once its role switch lands.)
+    var willJoin = n.mode === 'GW' || n.mode === 'Auto';
+    return r && r.on && sameChannel(r.channel, n.activeChannel) && willJoin ? 'keep' : 'none';
+  }
   var peers = freshPeers(n);
   for (var i = 0; i < peers.length; i++) {
-    if (peers[i].gateway && sameChannel(peers[i].channel, n.activeChannel)) return false;  // a gateway bridges us
+    if (peers[i].gateway && sameChannel(peers[i].channel, n.activeChannel)) return 'none';  // a gateway bridges us
   }
-  return true;
+  return 'ask';
 }
-function manageRequest(n, now, needed) {
+function keepAlive(n, cur, now) {
+  // A missing STATUS is not a reason to leave: a carrier with its screen off still answers pings.
+  var st = n.statuses[normName(cur.carrier)];
+  if (now - cur.heardAt > PROXY_SILENCE_MS || (st && st.wan === false)) giveUp(n, now, cur.carrier, AVOID_MS);
+  else if (now - cur.sentAt > PING_MS) {
+    cur.sentAt = now;
+    sendControl(n, { type: 'PROXY_WAN_PING', reqId: cur.id, to: cur.carrier });
+  }
+}
+// WAN back while a proxy carries us: connect directly; if that stalls, stay on the proxy and try again.
+function superviseHandoff(n, now, cur) {
+  if (!n.handoff) {
+    n.handoff = { since: now, askedAt: now };
+    bump(n.engine, 'handoffs');
+    simLog(n, 'SYS', n.name + ': WAN back, connecting ' + n.activeChannel + ' directly, staying on ' + cur.carrier);
+  } else if (now - n.handoff.askedAt >= HANDOFF_RETRY_MS) {
+    n.handoff.askedAt = now;
+    bump(n.engine, 'handoffRetries');
+    simLog(n, 'WARN', n.name + ': ' + n.activeChannel + ' not connected after ' +
+           Math.round((now - n.handoff.since) / 1000) + 's, staying on ' + cur.carrier);
+  }
+}
+function manageRequest(n, now, need) {
   var r = n.request;
-  if (r && (!needed || !sameChannel(r.channel, n.activeChannel))) {
+  if (r && (need === 'none' || !sameChannel(r.channel, n.activeChannel))) {
+    if (n.handoff && need === 'none') {
+      bump(n.engine, 'handoffsCompleted');
+      if (!inLiveKit(n, n.activeChannel)) bump(n.engine, 'proxyEndedBeforeConnected');
+      simLog(n, 'SYS', n.name + ': ' + n.activeChannel + ' connected directly, releasing ' + r.carrier);
+    }
     sendControl(n, { type: 'PROXY_WAN_END', reqId: r.id, to: r.carrier });
     n.request = null;
   }
-  if (!needed || now < n.askBlockedUntil) return;
+  if (need !== 'keep') n.handoff = null;
+  if (need === 'keep') {
+    var kept = n.request;
+    if (kept) { keepAlive(n, kept, now); if (n.request) superviseHandoff(n, now, kept); }
+    return;
+  }
+  if (need === 'none' || now < n.askBlockedUntil) return;
   var cur = n.request;
   if (cur) {
     if (cur.on) {
-      // A missing STATUS is not a reason to leave: a carrier with its screen off still answers pings.
-      var st = n.statuses[normName(cur.carrier)];
-      if (now - cur.heardAt > PROXY_SILENCE_MS || (st && st.wan === false)) giveUp(n, now, cur.carrier, AVOID_MS);
-      else if (now - cur.sentAt > PING_MS) {
-        cur.sentAt = now;
-        sendControl(n, { type: 'PROXY_WAN_PING', reqId: cur.id, to: cur.carrier });
-      }
+      keepAlive(n, cur, now);
     } else if (now - cur.sentAt > ASK_RETRY_MS) {
       if (cur.tries >= ASK_TRIES) giveUp(n, now, cur.carrier, AVOID_SILENT_MS);
       else askCarrier(n, cur, now);
@@ -431,7 +529,12 @@ function serveProxy(n, body, sender) {
   var count = 0;
   for (var k in n.proxies) count++;
   if (count >= MAX_PROXIES) { replyProxy(n, body.reqId, { status: 503, error: 'Busy' }); return; }
-  var p = { t2: bareName(sender), channel: ch, reqId: String(body.reqId), live: false, since: envNow(n) };
+  // In this channel ourselves under another PIN: one tag per channel per phone, so we cannot carry it.
+  if (sameChannel(n.channel, ch) && pinTag(ch, lookupCi(n.pins, ch)) !== pinTag(ch, body.pin)) {
+    replyProxy(n, body.reqId, { status: 409, error: 'In this channel with another PIN' });
+    return;
+  }
+  var p = { t2: bareName(sender), channel: ch, pin: String(body.pin || ''), reqId: String(body.reqId), live: false, since: envNow(n) };
   n.proxies[key] = p;
   n.engine.schedule(PROXY_CONNECT_MS, function() {
     if (n.proxies[key] !== p) return;
@@ -480,10 +583,11 @@ function bridgesChannel(n, ch) {
   for (var i = 0; i < peers.length; i++) if (!peers[i].gateway && sameChannel(peers[i].channel, ch)) return true;
   return false;
 }
-// injectOne: buildPacket(0x02, MAX_TTL, pid, isGw=false, sender, channel, body, FLAG_WAN)
+// injectOne: buildPacket(0x02, MAX_TTL, pid, isGw=false, sender, channel, body, FLAG_WAN, pinTagOf(channel)).
+// The LiveKit room checked the PIN, so the frame leaves with our tag for that channel.
 function wanFrame(n, pkt) {
   return { type: pkt.type, ttl: MAX_TTL, pid: pkt.pid, flags: FLAG_WAN, gwHops: n.gwHops,
-           sender: pkt.sender, ch: pkt.ch, body: pkt.body };
+           sender: pkt.sender, ch: pkt.ch, body: pkt.body, tag: meshPinTag(n, pkt.ch) };
 }
 function checkFrame(env, pkt) {
   var b = pkt.body;
@@ -555,10 +659,13 @@ function wanTalk(n, pkt) {
     }
   });
 }
-// MeshVoiceTap kind "mesh": a BLE frame heard for the first time that has neither passed a gateway
-// (FLAG_GW, already on LiveKit) nor come from WAN (FLAG_WAN) — no WAN -> BLE -> WAN loops
+// MeshVoiceTap kind "mesh": a BLE frame heard for the first time that is not already on WAN (FLAG_WAN,
+// FLAG_NO_WAN, or FLAG_GW unless the GW: talker still rides a proxy with FLAG_FLOOD) — no WAN -> BLE -> WAN
+// loops — and that carries our PIN tag for the channel, so nobody without the PIN talks into a PIN room.
 function wanTapMesh(n, pkt) {
-  if (pkt.type !== 0x02 || !pkt.ch || (pkt.flags & (FLAG_GW | FLAG_WAN))) return;
+  if (pkt.type !== 0x02 || !pkt.ch) return;
+  if ((pkt.flags & (FLAG_WAN | FLAG_NO_WAN)) || ((pkt.flags & FLAG_GW) && !(pkt.flags & FLAG_FLOOD))) return;
+  if ((pkt.tag || 0) !== meshPinTag(n, pkt.ch)) { bump(n.engine, 'pinTapRefused'); return; }
   if (bridgesChannel(n, pkt.ch)) wanUplink(n, pkt);
   // Anyone on a carried channel goes out once (a89a520): through their own proxy if they have one, else any.
   var ps = liveProxies(n);
@@ -606,6 +713,7 @@ function roleTick(n, now) {
   }
   var ep = n.endpointName;
   if (ep !== n._lastEp) { onRoleSwitch(n, n._lastEp); n._lastEp = ep; }
+  lkTick(n, now);
 }
 // startMeshNode with the same user: keep links, remember the old name, repeat hellos
 function onRoleSwitch(n, prev) {
@@ -828,7 +936,7 @@ class SimNode {
     const isVoice = (pkt.type === 0x02);
     this.recomputeRoute(now);
     // Downstream (FLAG_GW) and WAN-injected (FLAG_WAN, native mustFlood) frames always flood
-    const isUpstream = isVoice && !this.isGW && this.bestParent !== '' && !(pkt.flags & (FLAG_GW | FLAG_WAN));
+    const isUpstream = isVoice && !this.isGW && this.bestParent !== '' && !(pkt.flags & (FLAG_GW | FLAG_WAN | FLAG_FLOOD));
     const nodes = this.engine ? this.engine.nodes : [];
     const links = getLinksForNode(this, nodes);
 
@@ -884,7 +992,7 @@ class SimNode {
       arrivalTime: (this.engine ? this.engine.time : 0) + travelMs,
       pkt: { type: pkt.type, ttl: pkt.ttl, pid: pkt.pid,
              flags: pkt.flags, gwHops: pkt.gwHops,
-             sender: pkt.sender, ch: pkt.ch, body: pkt.body }
+             sender: pkt.sender, ch: pkt.ch, body: pkt.body, tag: pkt.tag || 0 }
     };
     q.push(fp.id);
     if (this.engine) {
@@ -913,7 +1021,7 @@ class SimNode {
     // Voice RX — channel match vs WAN echo suppression vs mismatch
     if (pkt.type === 0x02 && !isSelf(this, pkt.sender) && pkt.ch) {
       if (this.activeChannel !== '' && pkt.ch.toLowerCase() === this.activeChannel.toLowerCase()) {
-        playVoice(this, pkt, false);
+        if (!pinRejects(this, pkt)) playVoice(this, pkt, false);
       } else if (this.activeChannel !== '') {
         this.rxIgnCount++;
       }
@@ -956,7 +1064,7 @@ class SimNode {
       const downFlags = (this.isGW && pkt.type === 0x02) ? (pkt.flags | 1) : pkt.flags;
       const rel = { type: pkt.type, ttl: pkt.ttl - 1, pid: pkt.pid,
                     flags: downFlags, gwHops: pkt.gwHops,
-                    sender: pkt.sender, ch: pkt.ch, body: pkt.body };
+                    sender: pkt.sender, ch: pkt.ch, body: pkt.body, tag: pkt.tag || 0 };
       this.relCount++;
       this.floodPacket(rel, fromNode);
     }
@@ -1146,6 +1254,7 @@ class SimEngine {
     const pkt = n.buildPacket(0x02, MAX_TTL, pid, frame);
     this.recordSend(pid, n.id, n.activeChannel);
     // In a LiveKit room: audio track to members (their BLE copy is echo-suppressed), TOPIC_DOWN to wanters
+    decorateVoice(n, pkt);   // PIN tag + noWan/flood txFlags
     wanTalk(n, pkt);
     n.floodPacket(pkt, null);
   }
@@ -2130,8 +2239,12 @@ function scenario11() {
 // ═══════════════════════════════════════════════════════════════════════════
 //  SCENARIO 12 — Offline Channel PIN & WAN Reconcile
 //  PRO users without WAN join PIN-protected "Ops" (and open "Logistics") through a FREE carrier's
-//  WAN (T2-via-T1). A wrong PIN is refused with 403 and not retried. Then WAN returns: proxies
-//  close, users join LiveKit directly, and participant lists never show a user twice.
+//  WAN (T2-via-T1). BLE voice of a PIN channel carries the PIN tag (type 0x04 on the wire):
+//    - P-C (wrong PIN) and P-E (no PIN) on Ops must play 0 Ops frames, local BLE or WAN-relayed,
+//      and P-C's own voice must reach nobody on the real Ops (not even through the carrier).
+//    - P-B (right PIN, BLE only) keeps hearing local BLE and WAN-relayed Ops voice.
+//  Then WAN returns, make-before-break: P-A keeps its proxy until its own room is Connected (no gap),
+//  P-D's direct connection stalls for 15 s and it stays on the proxy without losing audio.
 // ═══════════════════════════════════════════════════════════════════════════
 function scenario12() {
   resetIds();
@@ -2140,19 +2253,32 @@ function scenario12() {
   const hqOps   = eng.addNode(mkNode('HQ-Ops',     'android', 5000,   0, 'GW',   'Ops'));
   const hqLog   = eng.addNode(mkNode('HQ-Log',     'android', 9000,   0, 'GW',   'Logistics'));
   const carrier = eng.addNode(mkNode('T1-Carrier', 'android',   50,   0, 'P2P',  'Alpha'));
+  const carrier2 = eng.addNode(mkNode('T1-Carrier2', 'android', 60,  40, 'P2P',  'Alpha'));
   const alphaL  = eng.addNode(mkNode('Alpha-Lis',  'ios',       40, -50, 'P2P',  'Alpha'));
   const pA      = eng.addNode(mkNode('P-A',        'ios',        0,   0, 'Auto', 'Ops'));
+  const pB      = eng.addNode(mkNode('P-B',        'android',  -40,  40, 'P2P',  'Ops'));
   const pC      = eng.addNode(mkNode('P-C',        'ios',       20,  60, 'Auto', 'Ops'));
+  const pE      = eng.addNode(mkNode('P-E',        'ios',       60, -40, 'P2P',  'Ops'));
   const pD      = eng.addNode(mkNode('P-D',        'android',   90,  20, 'Auto', 'Logistics'));
   hqOps.pins.Ops = '4321';
   pA.pins.Ops = '4321';
+  pB.pins.Ops = '4321';                       // right PIN, BLE only, stays offline
   pC.pins.Ops = '0000';                       // wrong PIN
+  // pE: on Ops with no PIN at all, BLE only
   setNodeTier(carrier, 'FREE');
+  setNodeTier(carrier2, 'FREE');              // second carrier: MAX_PROXIES = 3 per carrier
   setNodeTier(alphaL, 'FREE');
   alphaL.wanOff = true;                       // BLE-only FREE device
-  for (const n of [pA, pC, pD]) n.wanOff = true;
-  for (const n of [hqOps, hqLog, pA, carrier]) n.pttLatched = true;
+  for (const n of [pA, pB, pC, pD, pE]) n.wanOff = true;
+  for (const n of [hqOps, hqLog, pA, pC, carrier]) n.pttLatched = true;
   const tr = trackPlays(eng);
+  const carriers = [carrier, carrier2];
+  const proxyOf = name => {
+    for (const c of carriers) { const p = c.proxies[normName(name)]; if (p) return p; }
+    return null;
+  };
+  const opsTalkers = [hqOps, pA];
+  const leakedTo = rx => opsTalkers.reduce((s, t) => s + playsFrom(eng, tr, t, rx, 0, Infinity), 0);
 
   // ── Phase 1: offline, proxied ──
   let ghostSamples = 0, maxRoomRaw = 0, viewSamples = 0;
@@ -2161,56 +2287,93 @@ function scenario12() {
     const room = roomIdentities(e, 'Ops');
     maxRoomRaw = Math.max(maxRoomRaw, room.length);
     const v = channelView(hqOps, 'Ops');
-    const truth = mergeNames([room.map(displayIdentity)]).length;
+    const truth = mergeNames([room.map(displayIdentity), [hqOps.name]]).length;
     viewSamples++;
     if (v.names.length !== truth) ghostSamples++;
   };
   eng.runFor(25000, viewCheck);
   const t1 = eng.time;
-  const proxA = carrier.proxies[normName('P-A')], proxD = carrier.proxies[normName('P-D')];
-  const proxC = carrier.proxies[normName('P-C')];
+  const proxA = proxyOf('P-A'), proxB = proxyOf('P-B'), proxD = proxyOf('P-D');
   const refused403 = eng.stats.proxyRefused_403 || 0;
-  const pCBlocked = pC.request === null && pC.askBlockedUntil > eng.time;
+  const blocked = n => !proxyOf(n.name) && n.request === null && n.askBlockedUntil > eng.time;
   const p1Up = deliveredFraction(eng, tr, pA, [hqOps], 12000, t1 - 300);
   const p1Down = deliveredFraction(eng, tr, hqOps, [pA], 12000, t1 - 300);
   const p1Log = deliveredFraction(eng, tr, hqLog, [pD], 12000, t1 - 300);
-  const pCHeardHqViaMesh = playsFrom(eng, tr, hqOps, pC, 0, t1);
+  const pBLocal = deliveredFraction(eng, tr, pA, [pB], 12000, t1 - 300);
+  const pBWan = deliveredFraction(eng, tr, hqOps, [pB], 12000, t1 - 300);
   const opsRoomP1 = roomIdentities(eng, 'Ops').slice().sort().join(',');
-  const quotaP1 = carrier.wanQuotaMinutes;
+  const quotaP1 = carriers.every(c => c.wanQuotaMinutes === FREE_WAN_MINUTES);
 
-  // ── Phase 2: WAN comes back ──
+  // ── Phase 2: WAN comes back (make-before-break); P-D's direct LiveKit connection stalls ──
   for (const n of [pA, pC, pD]) n.wanOff = false;
+  pD.lkBlocked = true;
   const t2 = eng.time;
-  // Handover of P-A from proxy-P-A to its own LiveKit identity: overlap (both) or gap (neither)?
-  let overlapMs = 0, gapMs = 0, gapRun = 0, longestGap = 0;
-  eng.runFor(12000, (e, now) => {
+  const STALL_MS = 15000;
+  let overlapMs = 0, gapRun = 0, longestGap = 0, firstDirectAt = null, proxyGoneAt = null;
+  let pDProxyMissing = 0;
+  const handover = (e, now) => {
     viewCheck(e, now);
     const room = roomIdentities(e, 'Ops');
     const direct = room.includes('P-A'), viaProxy = room.includes('proxy-P-A');
+    if (direct && firstDirectAt === null) firstDirectAt = now;
+    if (!viaProxy && proxyGoneAt === null) proxyGoneAt = now;
     if (direct && viaProxy) overlapMs += STEP_MS;
-    if (!direct && !viaProxy) { gapMs += STEP_MS; gapRun += STEP_MS; longestGap = Math.max(longestGap, gapRun); }
+    if (!direct && !viaProxy) { gapRun += STEP_MS; longestGap = Math.max(longestGap, gapRun); }
     else gapRun = 0;
+  };
+  eng.runFor(STALL_MS, (e, now) => {
+    handover(e, now);
+    const p = proxyOf('P-D');
+    if (!(p && p.live)) pDProxyMissing += STEP_MS;
   });
+  const tStallEnd = eng.time;
+  const stallLog = deliveredFraction(eng, tr, hqLog, [pD], t2, tStallEnd - 300);
+  const pDWaited = !inLiveKit(pD, 'Logistics') && !!(pD.request && pD.request.on);
+  pD.lkBlocked = false;                       // the direct connection finally goes through
+  eng.runFor(6000, handover);
   const t3 = eng.time;
   const opsRoom = roomIdentities(eng, 'Ops').slice().sort().join(',');
   const logRoom = roomIdentities(eng, 'Logistics').slice().sort().join(',');
-  const anyProxyLeft = Object.keys(carrier.proxies).length;
-  const p2Up = deliveredFraction(eng, tr, pA, [hqOps], t2 + 3000, t3 - 300);
-  const p2Down = deliveredFraction(eng, tr, hqOps, [pA], t2 + 3000, t3 - 300);
-  const p2Log = deliveredFraction(eng, tr, hqLog, [pD], t2 + 3000, t3 - 300);
+  // P-B never gets WAN back; once P-A is a gateway in Ops it bridges P-B, so P-B lets its proxy go too
+  const proxiesLeft = carriers.flatMap(c => Object.values(c.proxies).map(p => p.t2)).sort().join(',');
+  // Continuity across P-A's handover, and over the whole phase for P-D
+  const hoUp = deliveredFraction(eng, tr, pA, [hqOps], t2 - 1000, t2 + 6000);
+  const hoDown = deliveredFraction(eng, tr, hqOps, [pA], t2 - 1000, t2 + 6000);
+  const p2Log = deliveredFraction(eng, tr, hqLog, [pD], t2, t3 - 300);
+  const p2Up = deliveredFraction(eng, tr, pA, [hqOps], t2 + 6000, t3 - 300);
+  const p2Down = deliveredFraction(eng, tr, hqOps, [pA], t2 + 6000, t3 - 300);
+  const pBLocal2 = deliveredFraction(eng, tr, pA, [pB], t2, t3 - 300);
+  const pBWan2 = deliveredFraction(eng, tr, hqOps, [pB], t2, t3 - 300);
+
+  // PIN isolation, both phases
+  const leakC = leakedTo(pC), leakE = leakedTo(pE);
+  const pCReached = [hqOps, pA, pB, pE].reduce((s, rx) => s + playsFrom(eng, tr, pC, rx, 0, Infinity), 0);
 
   const c = checks([
-    ['P-A carried (Ops, PIN ok)', !!(proxA && proxA.live)],
+    ['P-A, P-B carried (Ops, PIN ok)', !!(proxA && proxA.live) && !!(proxB && proxB.live)],
     ['P-D carried (Logistics)', !!(proxD && proxD.live)],
-    ['wrong PIN refused 403, not retried', !proxC && refused403 === 1 && pCBlocked],
+    ['wrong/no PIN refused 403, not retried', refused403 === 2 && blocked(pC) && blocked(pE)],
     ['proxied Ops up/down >= 90%', p1Up >= 0.9 && p1Down >= 0.9],
     ['proxied Logistics >= 90%', p1Log >= 0.9],
-    ['Ops room shows proxy identity', opsRoomP1 === 'HQ-Ops,proxy-P-A'],
-    ['carrier quota untouched', quotaP1 === FREE_WAN_MINUTES && carrier.wanQuotaMinutes === FREE_WAN_MINUTES],
-    ['proxies closed after WAN returns', anyProxyLeft === 0 && pA.request === null && pD.request === null],
+    ['Ops room shows proxy identities', opsRoomP1 === 'HQ-Ops,proxy-P-A,proxy-P-B'],
+    ['carrier quota untouched', quotaP1 && carriers.every(c => c.wanQuotaMinutes === FREE_WAN_MINUTES)],
+    ['PIN: wrong-PIN P-C plays 0 Ops frames', leakC === 0],
+    ['PIN: no-PIN P-E plays 0 Ops frames', leakE === 0],
+    ['PIN: frames offered and dropped', pC.rxPinDropCount > 0 && pE.rxPinDropCount > 0],
+    ['PIN: wrong-PIN talker reaches nobody', pCReached === 0 && (eng.stats.pinTapRefused || 0) > 0],
+    ['PIN: right PIN hears local BLE >= 90%', pBLocal >= 0.9 && pBLocal2 >= 0.9],
+    ['PIN: right PIN hears WAN-relayed >= 90%', pBWan >= 0.9 && pBWan2 >= 0.9],
+    ['handover: proxy kept until Connected', (eng.stats.proxyEndedBeforeConnected || 0) === 0 &&
+                                             firstDirectAt !== null && proxyGoneAt !== null && proxyGoneAt >= firstDirectAt],
+    ['handover: overlap, no gap', overlapMs > 0 && longestGap === 0],
+    ['handover: P-A audio continuous >= 98%', hoUp >= 0.98 && hoDown >= 0.98],
+    ['stall: P-D stays on proxy', pDWaited && pDProxyMissing === 0 && (eng.stats.handoffRetries || 0) >= 1],
+    ['stall: P-D audio continuous >= 98%', stallLog >= 0.98 && p2Log >= 0.98],
+    ['proxies closed after rooms connect', proxiesLeft === '' && pA.request === null && pD.request === null],
+    ['P-B moved to P-A gateway bridge, no loss', pB.request === null && bridgesChannel(pA, 'Ops') && pBWan2 >= 0.98],
     ['rooms reconciled (no proxy- left)', opsRoom === 'HQ-Ops,P-A' && logRoom === 'HQ-Log,P-D'],
     ['wrong PIN stays out of Ops room', !inLiveKit(pC, 'Ops')],
-    ['direct WAN Ops/Logistics >= 90%', p2Up >= 0.9 && p2Down >= 0.9 && p2Log >= 0.9],
+    ['direct WAN Ops >= 90%', p2Up >= 0.9 && p2Down >= 0.9],
     ['participant list never doubled', ghostSamples === 0 && viewSamples > 0],
     ['channel isolation (no cross-channel plays)', eng.crossChannelPlays === 0],
     ['no dup plays', eng.dupPlays === 0]
@@ -2221,15 +2384,18 @@ function scenario12() {
     nodes: eng.nodes.length,
     channels: 3,
     result: c.pass ? 'PASS' : 'FAIL',
-    deliveryPct: (Math.min(p2Up, p2Down, p2Log) * 100).toFixed(1),
+    deliveryPct: (Math.min(hoUp, hoDown, p2Log) * 100).toFixed(1),
     avgHops: eng.avgHops(),
     queueDrops: eng.nodes.reduce((s, n) => s + n.drpCount, 0),
     loopCount: eng.loopCount,
-    extra: `P1 rooms Ops=[${opsRoomP1}] up=${pct(p1Up)} down=${pct(p1Down)} log=${pct(p1Log)} 403s=${refused403} | ` +
-           `P2 Ops=[${opsRoom}] Log=[${logRoom}] proxiesLeft=${anyProxyLeft} up=${pct(p2Up)} down=${pct(p2Down)} | ` +
-           `room raw max=${maxRoomRaw} doubled=${ghostSamples}/${viewSamples} crossCh=${eng.crossChannelPlays} | ` +
-           `handover P-A: overlap=${overlapMs}ms gap=${longestGap}ms | ` +
-           `NOTE wrong-PIN P-C still heard ${pCHeardHqViaMesh} HQ-Ops frames over BLE (PIN gates WAN join only)` +
+    extra: `P1 Ops=[${opsRoomP1}] up=${pct(p1Up)} down=${pct(p1Down)} log=${pct(p1Log)} 403s=${refused403} | ` +
+           `PIN leaks: P-C(wrong)=${leakC} P-E(none)=${leakE} P-C reached=${pCReached} ` +
+           `dropped=${eng.stats.pinDropped || 0} tapRefused=${eng.stats.pinTapRefused || 0} | ` +
+           `P-B(right) local=${pct(pBLocal)}/${pct(pBLocal2)} wan=${pct(pBWan)}/${pct(pBWan2)} (P1/P2) | ` +
+           `handover P-A: overlap=${overlapMs}ms gap=${longestGap}ms audio up=${pct(hoUp)} down=${pct(hoDown)} | ` +
+           `stall P-D ${STALL_MS / 1000}s: proxy missing=${pDProxyMissing}ms retries=${eng.stats.handoffRetries || 0} ` +
+           `audio=${pct(stallLog)} | P2 Ops=[${opsRoom}] Log=[${logRoom}] proxiesLeft=[${proxiesLeft}] | ` +
+           `doubled=${ghostSamples}/${viewSamples} (room raw max ${maxRoomRaw}) crossCh=${eng.crossChannelPlays}` +
            (c.failed.length ? ' | FAILED: ' + c.failed.join('; ') : '')
   };
 }
