@@ -242,7 +242,8 @@ function initTierState(n) {
   n.suspended = false;
   n.previousName = '';
   n.roleSwitches = 0;
-  n.account = null;             // { tag, issuedAt }: 4-byte account hash and sign-in time from the lease
+  n.account = null;             // { tag, issuedAt, maxDevices }: account hash, sign-in time and limit from the lease
+  n.siblings = {};              // other PRO devices of our account heard over BLE
   n.statuses = {};
   n.beacons = {};
   n.beaconAt = -1e12;
@@ -351,13 +352,8 @@ function onControl(n, body, sender) {
   var who = bareName(sender), key = normName(who);
   if (body.type === 'CHAN') {
     n.beacons[normName(body.n) + '|' + body.t] = { name: String(body.n), tag: body.t, at: envNow(n) };
-  } else if (body.type === 'STATUS' && isDuplicateAccount(n, body)) {
-    // WanBridge.checkDuplicate: offline, the earlier sign-in of one account gives up Pro.
-    if (!hasWan(n) && body.wan !== true && n.tier === 'PRO' && body.tier === 'pro' && body.i > n.account.issuedAt) {
-      bump(n.engine, 'duplicateStepDowns');
-      setNodeTier(n, 'FREE');
-    }
   } else if (body.type === 'STATUS') {
+    if (isDuplicateAccount(n, body)) enforceDeviceLimit(n, body, key);
     if (!n.statuses[key]) delete n.avoid[key];   // back in range: worth another try
     n.statuses[key] = {
       name: who,
@@ -384,6 +380,24 @@ function onControl(n, body, sender) {
   }
 }
 function isDuplicateAccount(n, body) { return !!n.account && body.a === n.account.tag; }
+// WanBridge.checkDuplicate: offline, once more devices of one account are heard than it allows, the oldest give up Pro.
+function enforceDeviceLimit(n, body, key) {
+  var now = envNow(n);
+  if (body.tier === 'pro') n.siblings[key] = { issuedAt: body.i || 0, maxDevices: body.m || 0, at: now };
+  else delete n.siblings[key];
+  var others = [];
+  for (var k in n.siblings) {
+    if (now - n.siblings[k].at >= STATUS_TTL_MS) delete n.siblings[k];
+    else others.push(n.siblings[k]);
+  }
+  if (hasWan(n) || n.tier !== 'PRO') return;
+  var latest = others.reduce(function (a, b) { return b.issuedAt > a.issuedAt && b.maxDevices > 0 ? b : a; }, n.account);
+  var older = others.filter(function (s) { return s.issuedAt < n.account.issuedAt; }).length;
+  if (older < others.length + 1 - (latest.maxDevices || 1)) {
+    bump(n.engine, 'duplicateStepDowns');
+    setNodeTier(n, 'FREE');
+  }
+}
 function isForMe(n, body) {
   var to = String(body.to || '');
   return to !== '' && matchesWire('P2P:' + to, to, n.name);
@@ -417,7 +431,7 @@ function sendStatus(n, now, need) {
   // While a proxy still carries us we do not offer to carry others, and the carrier keeps carrying us.
   var body = { type: 'STATUS', tier: n.tier.toLowerCase(), wan: hasWan(n) && need !== 'keep',
                needsWanProxy: need !== 'none', activeChannel: n.activeChannel };
-  if (n.account) { body.a = n.account.tag; body.i = n.account.issuedAt; }
+  if (n.account) { body.a = n.account.tag; body.i = n.account.issuedAt; body.m = n.account.maxDevices || 1; }
   var sig = JSON.stringify(body);
   if (sig === n.statusSig && now - n.statusAt < STATUS_MS) return;
   n.statusSig = sig;
@@ -2716,7 +2730,7 @@ console.log('║  ProxChat Mesh Simulator — Stress-Test Suite                 
 console.log('║  Per-Talker Jitter Buffers / GW-P2P Switching / BLE Auth     ║');
 console.log('║  32-Device / 8-Channel / maxTTL=8                            ║');
 console.log('╚══════════════════════════════════════════════════════════════╝');
-// Two offline phones on one account: only the later sign-in stays Pro; an online pair is left to the server.
+// Offline phones on one account: only those beyond its device limit give up Pro, oldest sign-in first.
 function scenario14() {
   resetIds();
   const eng = new SimEngine();
@@ -2725,7 +2739,17 @@ function scenario14() {
   const other = eng.addNode(mkNode('Other-Acct', 'android',  80, 0, 'P2P', 'Alpha'));
   const webA  = eng.addNode(mkNode('Online-Old', 'android', 120, 0, 'P2P', 'Alpha'));
   const webB  = eng.addNode(mkNode('Online-New', 'android', 160, 0, 'P2P', 'Alpha'));
-  for (const n of [older, newer, other]) n.wanOff = true;
+  const duoA   = eng.addNode(mkNode('Duo-A',      'android', 200, 0, 'P2P', 'Alpha'));
+  const duoB   = eng.addNode(mkNode('Duo-B',      'ios',     240, 0, 'P2P', 'Alpha'));
+  const trioA  = eng.addNode(mkNode('Trio-Old',   'android', 280, 0, 'P2P', 'Alpha'));
+  const trioB  = eng.addNode(mkNode('Trio-Mid',   'ios',     320, 0, 'P2P', 'Alpha'));
+  const trioC  = eng.addNode(mkNode('Trio-New',   'android', 360, 0, 'P2P', 'Alpha'));
+  for (const n of [older, newer, other, duoA, duoB, trioA, trioB, trioC]) n.wanOff = true;
+  duoA.account  = { tag: 'dddd0004', issuedAt: 1000, maxDevices: 2 };
+  duoB.account  = { tag: 'dddd0004', issuedAt: 2000, maxDevices: 2 };
+  trioA.account = { tag: 'eeee0005', issuedAt: 1000, maxDevices: 2 };
+  trioB.account = { tag: 'eeee0005', issuedAt: 2000, maxDevices: 2 };
+  trioC.account = { tag: 'eeee0005', issuedAt: 3000, maxDevices: 2 };
   older.account = { tag: 'aaaa0001', issuedAt: 1000 };
   newer.account = { tag: 'aaaa0001', issuedAt: 2000 };
   other.account = { tag: 'bbbb0002', issuedAt: 500 };
@@ -2737,7 +2761,9 @@ function scenario14() {
     ['newer offline twin stays Pro', newer.tier === 'PRO'],
     ['other account untouched', other.tier === 'PRO'],
     ['online pair untouched', webA.tier === 'PRO' && webB.tier === 'PRO'],
-    ['one step-down', eng.stats.duplicateStepDowns === 1]
+    ['two devices within a limit of 2 stay Pro', duoA.tier === 'PRO' && duoB.tier === 'PRO'],
+    ['third device: only the oldest steps down', trioA.tier === 'FREE' && trioB.tier === 'PRO' && trioC.tier === 'PRO'],
+    ['two step-downs', eng.stats.duplicateStepDowns === 2]
   ]);
   return {
     name: 'Offline Duplicate-Account Guard', nodes: eng.nodes.length, channels: 1,

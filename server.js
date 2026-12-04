@@ -440,7 +440,8 @@ function initTierState(n) {
   n.suspended = false;
   n.previousName = '';
   n.roleSwitches = 0;
-  n.account = null;             // { tag, issuedAt }: 4-byte account hash and sign-in time from the lease
+  n.account = null;             // { tag, issuedAt, maxDevices }: account hash, sign-in time and limit from the lease
+  n.siblings = {};              // other PRO devices of our account heard over BLE
   n.statuses = {};
   n.beacons = {};
   n.beaconAt = -1e12;
@@ -549,13 +550,8 @@ function onControl(n, body, sender) {
   var who = bareName(sender), key = normName(who);
   if (body.type === 'CHAN') {
     n.beacons[normName(body.n) + '|' + body.t] = { name: String(body.n), tag: body.t, at: envNow(n) };
-  } else if (body.type === 'STATUS' && isDuplicateAccount(n, body)) {
-    // WanBridge.checkDuplicate: offline, the earlier sign-in of one account gives up Pro.
-    if (!hasWan(n) && body.wan !== true && n.tier === 'PRO' && body.tier === 'pro' && body.i > n.account.issuedAt) {
-      bump(n.engine, 'duplicateStepDowns');
-      setNodeTier(n, 'FREE');
-    }
   } else if (body.type === 'STATUS') {
+    if (isDuplicateAccount(n, body)) enforceDeviceLimit(n, body, key);
     if (!n.statuses[key]) delete n.avoid[key];   // back in range: worth another try
     n.statuses[key] = {
       name: who,
@@ -582,6 +578,24 @@ function onControl(n, body, sender) {
   }
 }
 function isDuplicateAccount(n, body) { return !!n.account && body.a === n.account.tag; }
+// WanBridge.checkDuplicate: offline, once more devices of one account are heard than it allows, the oldest give up Pro.
+function enforceDeviceLimit(n, body, key) {
+  var now = envNow(n);
+  if (body.tier === 'pro') n.siblings[key] = { issuedAt: body.i || 0, maxDevices: body.m || 0, at: now };
+  else delete n.siblings[key];
+  var others = [];
+  for (var k in n.siblings) {
+    if (now - n.siblings[k].at >= STATUS_TTL_MS) delete n.siblings[k];
+    else others.push(n.siblings[k]);
+  }
+  if (hasWan(n) || n.tier !== 'PRO') return;
+  var latest = others.reduce(function (a, b) { return b.issuedAt > a.issuedAt && b.maxDevices > 0 ? b : a; }, n.account);
+  var older = others.filter(function (s) { return s.issuedAt < n.account.issuedAt; }).length;
+  if (older < others.length + 1 - (latest.maxDevices || 1)) {
+    bump(n.engine, 'duplicateStepDowns');
+    setNodeTier(n, 'FREE');
+  }
+}
 function isForMe(n, body) {
   var to = String(body.to || '');
   return to !== '' && matchesWire('P2P:' + to, to, n.name);
@@ -615,7 +629,7 @@ function sendStatus(n, now, need) {
   // While a proxy still carries us we do not offer to carry others, and the carrier keeps carrying us.
   var body = { type: 'STATUS', tier: n.tier.toLowerCase(), wan: hasWan(n) && need !== 'keep',
                needsWanProxy: need !== 'none', activeChannel: n.activeChannel };
-  if (n.account) { body.a = n.account.tag; body.i = n.account.issuedAt; }
+  if (n.account) { body.a = n.account.tag; body.i = n.account.issuedAt; body.m = n.account.maxDevices || 1; }
   var sig = JSON.stringify(body);
   if (sig === n.statusSig && now - n.statusAt < STATUS_MS) return;
   n.statusSig = sig;
