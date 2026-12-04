@@ -226,8 +226,8 @@ var TRAVEL_PER_M    = 0.08;    // ms per meter
 //   src/utils/participants.ts   case-insensitive participant merge that folds GW:/P2P:/proxy- names
 //   src/mesh/useMeshRelay.ts    a gateway without WAN runs as P2P; Android GW->P2P skips the 450 ms debounce
 //   MeshNearbyModule.kt/.swift  in-place role switch (previousName, repeated hellos), per-link BLE tx queues
-// Simulator rules for FREE (T1): Alpha/Bravo free of charge; a PRO (T2) channel heard over BLE (STATUS) can be joined
-// while the daily quota lasts; at 0 the node falls back to its Alpha/Bravo channel and keeps WAN + BLE.
+// Simulator rules for FREE (T1): Alpha/Bravo free of charge; a PRO (T2) channel heard over BLE (CHAN beacon: name +
+// PIN tag, never the PIN) can be joined with the right PIN while the daily quota lasts; at 0 the node falls back to its Alpha/Bravo channel and keeps WAN + BLE.
 // A PRO without WAN carried by a FREE/PRO device (T2-via-T1) is never billed to either side.
 var FREE_CHANNELS = ['Alpha', 'Bravo'];
 var FREE_WAN_MINUTES = 30;          // FREE_WAN_SEC = 1800 per UTC day
@@ -441,6 +441,8 @@ function initTierState(n) {
   n.previousName = '';
   n.roleSwitches = 0;
   n.statuses = {};
+  n.beacons = {};
+  n.beaconAt = -1e12;
   n.proxies = {};
   n.request = null;
   n.avoid = {};
@@ -472,16 +474,34 @@ function setNodeTier(n, tier) {
   simLog(n, 'SYS', n.name + ' tier -> ' + tier);
   return true;
 }
-function t2Detected(n, ch) {
-  var now = envNow(n);
-  for (var k in n.statuses) {
-    var s = n.statuses[k];
-    if (s.tier === 'pro' && now - s.at < STATUS_TTL_MS && sameChannel(s.activeChannel, ch)) return true;
+// WanBridge.nearbyChannels: PIN tags (0 = open) of a PRO channel heard in CHAN beacons.
+function heardTags(n, ch) {
+  var now = envNow(n), out = [];
+  for (var k in n.beacons) {
+    var b = n.beacons[k];
+    if (now - b.at < STATUS_TTL_MS && sameChannel(b.name, ch)) out.push(b.tag);
   }
-  return false;
+  return out;
+}
+function t2Detected(n, ch) { return heardTags(n, ch).length > 0; }
+// useMultiChannelLiveKit.joinChannel, mode 'join': the server decides when reachable, else the beacon tag.
+// 'missing' means Join must not create it: that needs an explicit Create.
+function joinCheck(n, ch, pin) {
+  var tags = heardTags(n, ch), need = channelPin(n.engine, ch);
+  if (hasWan(n) && need) return String(pin || '') === need ? 'ok' : 'invalid-pin';
+  if (!tags.length) return hasWan(n) && roomIdentities(n.engine, ch).length ? 'ok' : 'missing';
+  var locked = tags.filter(function(t) { return t !== 0; });
+  return !locked.length || locked.indexOf(pinTag(ch, pin)) >= 0 ? 'ok' : 'invalid-pin';
+}
+// WanBridge.sendBeacons: a PRO advertises the custom channel it is verified in.
+function sendBeacon(n, now) {
+  var ch = n.activeChannel;
+  if (n.tier !== 'PRO' || !ch || isFreeChannel(ch) || !pinOk(n, ch) || now - n.beaconAt < STATUS_MS) return;
+  n.beaconAt = now;
+  sendControl(n, { type: 'CHAN', n: ch, t: pinTag(ch, lookupCi(n.pins, ch)) });
 }
 // Channel change requested by the user (or a scenario). FREE may only take a PRO channel it hears over BLE.
-function setNodeChannel(n, ch) {
+function setNodeChannel(n, ch, pin) {
   ch = ch || '';
   if (n.tier !== 'FREE' || ch === '' || isFreeChannel(ch)) {
     n.channel = ch;
@@ -492,12 +512,14 @@ function setNodeChannel(n, ch) {
   var why = '';
   if (!(n.wanQuotaMinutes > 0)) why = 'no WAN minutes left today';
   else if (!t2Detected(n, ch)) why = ch + ' not detected over BLE';
+  else if (joinCheck(n, ch, pin === undefined ? lookupCi(n.pins, ch) : pin) !== 'ok') why = 'invalid PIN';
   if (why) {
     bump(n.engine, 'freeJoinRefused');
     simLog(n, 'WARN', n.name + ' (FREE) cannot join ' + ch + ': ' + why);
     return { ok: false, reason: why };
   }
   n.channel = ch;
+  if (pin !== undefined) n.pins[ch] = pin;
   n.t2Admitted = true;
   n.quotaAt = envNow(n);
   bump(n.engine, 'freeT2Joins');
@@ -524,7 +546,9 @@ function sendControl(n, body) {
 }
 function onControl(n, body, sender) {
   var who = bareName(sender), key = normName(who);
-  if (body.type === 'STATUS') {
+  if (body.type === 'CHAN') {
+    n.beacons[normName(body.n) + '|' + body.t] = { name: String(body.n), tag: body.t, at: envNow(n) };
+  } else if (body.type === 'STATUS') {
     if (!n.statuses[key]) delete n.avoid[key];   // back in range: worth another try
     n.statuses[key] = {
       name: who,
@@ -575,6 +599,7 @@ function bridgeTick(n) {
   }
   var need = proxyNeed(n);
   sendStatus(n, now, need);
+  sendBeacon(n, now);
   manageRequest(n, now, need);
   checkProxies(n, now);
 }
