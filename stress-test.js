@@ -242,6 +242,7 @@ function initTierState(n) {
   n.suspended = false;
   n.previousName = '';
   n.roleSwitches = 0;
+  n.account = null;             // { tag, issuedAt }: 4-byte account hash and sign-in time from the lease
   n.statuses = {};
   n.beacons = {};
   n.beaconAt = -1e12;
@@ -350,6 +351,12 @@ function onControl(n, body, sender) {
   var who = bareName(sender), key = normName(who);
   if (body.type === 'CHAN') {
     n.beacons[normName(body.n) + '|' + body.t] = { name: String(body.n), tag: body.t, at: envNow(n) };
+  } else if (body.type === 'STATUS' && isDuplicateAccount(n, body)) {
+    // WanBridge.checkDuplicate: offline, the earlier sign-in of one account gives up Pro.
+    if (!hasWan(n) && body.wan !== true && n.tier === 'PRO' && body.tier === 'pro' && body.i > n.account.issuedAt) {
+      bump(n.engine, 'duplicateStepDowns');
+      setNodeTier(n, 'FREE');
+    }
   } else if (body.type === 'STATUS') {
     if (!n.statuses[key]) delete n.avoid[key];   // back in range: worth another try
     n.statuses[key] = {
@@ -376,6 +383,7 @@ function onControl(n, body, sender) {
     if (p2 && p2.reqId === body.reqId) closeProxy(n, key, 'released', false);
   }
 }
+function isDuplicateAccount(n, body) { return !!n.account && body.a === n.account.tag; }
 function isForMe(n, body) {
   var to = String(body.to || '');
   return to !== '' && matchesWire('P2P:' + to, to, n.name);
@@ -409,6 +417,7 @@ function sendStatus(n, now, need) {
   // While a proxy still carries us we do not offer to carry others, and the carrier keeps carrying us.
   var body = { type: 'STATUS', tier: n.tier.toLowerCase(), wan: hasWan(n) && need !== 'keep',
                needsWanProxy: need !== 'none', activeChannel: n.activeChannel };
+  if (n.account) { body.a = n.account.tag; body.i = n.account.issuedAt; }
   var sig = JSON.stringify(body);
   if (sig === n.statusSig && now - n.statusAt < STATUS_MS) return;
   n.statusSig = sig;
@@ -2707,6 +2716,36 @@ console.log('║  ProxChat Mesh Simulator — Stress-Test Suite                 
 console.log('║  Per-Talker Jitter Buffers / GW-P2P Switching / BLE Auth     ║');
 console.log('║  32-Device / 8-Channel / maxTTL=8                            ║');
 console.log('╚══════════════════════════════════════════════════════════════╝');
+// Two offline phones on one account: only the later sign-in stays Pro; an online pair is left to the server.
+function scenario14() {
+  resetIds();
+  const eng = new SimEngine();
+  const older = eng.addNode(mkNode('Twin-Old',   'android',   0, 0, 'P2P', 'Alpha'));
+  const newer = eng.addNode(mkNode('Twin-New',   'ios',      40, 0, 'P2P', 'Alpha'));
+  const other = eng.addNode(mkNode('Other-Acct', 'android',  80, 0, 'P2P', 'Alpha'));
+  const webA  = eng.addNode(mkNode('Online-Old', 'android', 120, 0, 'P2P', 'Alpha'));
+  const webB  = eng.addNode(mkNode('Online-New', 'android', 160, 0, 'P2P', 'Alpha'));
+  for (const n of [older, newer, other]) n.wanOff = true;
+  older.account = { tag: 'aaaa0001', issuedAt: 1000 };
+  newer.account = { tag: 'aaaa0001', issuedAt: 2000 };
+  other.account = { tag: 'bbbb0002', issuedAt: 500 };
+  webA.account  = { tag: 'cccc0003', issuedAt: 1000 };
+  webB.account  = { tag: 'cccc0003', issuedAt: 2000 };
+  eng.runFor(15000);
+  const c = checks([
+    ['older offline twin steps down', older.tier === 'FREE'],
+    ['newer offline twin stays Pro', newer.tier === 'PRO'],
+    ['other account untouched', other.tier === 'PRO'],
+    ['online pair untouched', webA.tier === 'PRO' && webB.tier === 'PRO'],
+    ['one step-down', eng.stats.duplicateStepDowns === 1]
+  ]);
+  return {
+    name: 'Offline Duplicate-Account Guard', nodes: eng.nodes.length, channels: 1,
+    result: c.pass ? 'PASS' : 'FAIL', deliveryPct: 'N/A', avgHops: 'N/A', queueDrops: 0, loopCount: eng.loopCount,
+    extra: `old=${older.tier} new=${newer.tier} other=${other.tier}` + (c.failed.length ? ' | FAILED: ' + c.failed.join('; ') : '')
+  };
+}
+
 const SCENARIOS = [
   ['Rolling Auto WAN Loss & Recovery', scenario1],
   ['High-Density Room (32 dev, 8 ch)', scenario2],
@@ -2720,7 +2759,8 @@ const SCENARIOS = [
   ['Android GW→P2P Rapid Flap', scenario10],
   ['iOS Background Suspension Bridge', scenario11],
   ['Offline Channel PIN & WAN Reconcile', scenario12],
-  ['Multi-Talker 8 kHz Jitter + 3-Hop BLE', scenario13]
+  ['Multi-Talker 8 kHz Jitter + 3-Hop BLE', scenario13],
+  ['Offline Duplicate-Account Guard', scenario14]
 ];
 
 // Optional filter: node stress-test.js 9 10   (runs only those scenario numbers)

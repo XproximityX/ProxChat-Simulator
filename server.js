@@ -440,6 +440,7 @@ function initTierState(n) {
   n.suspended = false;
   n.previousName = '';
   n.roleSwitches = 0;
+  n.account = null;             // { tag, issuedAt }: 4-byte account hash and sign-in time from the lease
   n.statuses = {};
   n.beacons = {};
   n.beaconAt = -1e12;
@@ -548,6 +549,12 @@ function onControl(n, body, sender) {
   var who = bareName(sender), key = normName(who);
   if (body.type === 'CHAN') {
     n.beacons[normName(body.n) + '|' + body.t] = { name: String(body.n), tag: body.t, at: envNow(n) };
+  } else if (body.type === 'STATUS' && isDuplicateAccount(n, body)) {
+    // WanBridge.checkDuplicate: offline, the earlier sign-in of one account gives up Pro.
+    if (!hasWan(n) && body.wan !== true && n.tier === 'PRO' && body.tier === 'pro' && body.i > n.account.issuedAt) {
+      bump(n.engine, 'duplicateStepDowns');
+      setNodeTier(n, 'FREE');
+    }
   } else if (body.type === 'STATUS') {
     if (!n.statuses[key]) delete n.avoid[key];   // back in range: worth another try
     n.statuses[key] = {
@@ -574,6 +581,7 @@ function onControl(n, body, sender) {
     if (p2 && p2.reqId === body.reqId) closeProxy(n, key, 'released', false);
   }
 }
+function isDuplicateAccount(n, body) { return !!n.account && body.a === n.account.tag; }
 function isForMe(n, body) {
   var to = String(body.to || '');
   return to !== '' && matchesWire('P2P:' + to, to, n.name);
@@ -607,6 +615,7 @@ function sendStatus(n, now, need) {
   // While a proxy still carries us we do not offer to carry others, and the carrier keeps carrying us.
   var body = { type: 'STATUS', tier: n.tier.toLowerCase(), wan: hasWan(n) && need !== 'keep',
                needsWanProxy: need !== 'none', activeChannel: n.activeChannel };
+  if (n.account) { body.a = n.account.tag; body.i = n.account.issuedAt; }
   var sig = JSON.stringify(body);
   if (sig === n.statusSig && now - n.statusAt < STATUS_MS) return;
   n.statusSig = sig;
