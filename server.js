@@ -24,7 +24,7 @@ const HTML = `<!DOCTYPE html>
 <title>WorkBand Extended-Range Mesh Simulator</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
-html,body{height:100%;background:#0f172a;color:#e2e8f0;font-family:'Consolas','Courier New',monospace;font-size:13px;overflow:hidden}
+html,body{height:100%;background:#000000;color:#e2e8f0;font-family:'Consolas','Courier New',monospace;font-size:13px;overflow:hidden}
 #app{display:flex;flex-direction:column;height:100vh}
 #toolbar{display:flex;align-items:center;gap:6px;padding:6px 10px;background:#1e293b;border-bottom:1px solid #334155;flex-shrink:0;flex-wrap:wrap}
 #toolbar button{padding:4px 10px;border:1px solid #475569;background:#0f172a;color:#e2e8f0;border-radius:4px;cursor:pointer;font-size:12px;white-space:nowrap}
@@ -80,6 +80,7 @@ td select{background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radiu
 <div id="app">
   <div id="toolbar">
     <button id="btn-hybrid" title="Load 2 iPhones + 2 Android Relays + 2 distant iPhones + 1 GW">📡 Hybrid Scenario</button>
+    <button id="btn-relay" title="A Relay with WAN bridges 12 of 14 offline PRO users, 1 and 2 hops away; a FREE phone takes the overflow">🟡 Relay Gateway</button>
     <button id="btn-tiers" title="FREE on a PRO channel (quota), PRO without WAN carried by a FREE node, remote HQ">🎟 Tier Scenario</button>
     <button id="btn-addi">+ iOS</button>
     <button id="btn-adda">+ Android</button>
@@ -241,7 +242,9 @@ var PROXY_SILENCE_MS = 40000;
 var AVOID_MS = 60000;
 var AVOID_SILENT_MS = 15000;
 var AUTH_BLOCK_MS = 15000;
-var MAX_PROXIES = 3;
+var MAX_PROXIES = 3;                // PRO users a phone carries at once
+var MAX_RELAY_PROXIES = 12;         // PRO users a Relay node carries at once
+var CARRIER_RANK = { relay: 0, free: 1, pro: 2 };   // Relay nodes are the preferred WAN carriers
 var PROXY_CONNECT_MS = 400;         // POST /proxy-token + LiveKit connect
 var WAN_LATENCY_MS = 40;            // LiveKit one-way (audio track or data packet)
 var MAX_QUOTA_STEP_MS = 30000;      // useWanQuota MAX_STEP_SEC
@@ -344,7 +347,11 @@ function lookupCi(map, key) {
 }
 function channelPin(env, ch) { return lookupCi(env.channelPins || {}, ch); }
 function pinOk(n, ch) { var need = channelPin(n.engine, ch); return !need || need === lookupCi(n.pins, ch); }
-function hasWan(n) { return !n.wanOff && n.tier !== 'RELAY' && !n.suspended; }
+function hasWan(n) { return !n.wanOff && !n.suspended; }
+// A Relay (no login, no channel): the RELAY tier, or the sim's Pure Relay mode.
+function isRelayNode(n) { return n.tier === 'RELAY' || n.mode === 'Pure Relay'; }
+function proxyCap(n) { return isRelayNode(n) ? MAX_RELAY_PROXIES : MAX_PROXIES; }
+function bridgedCount(n) { var c = 0; for (var k in n.proxies) if (n.proxies[k].live) c++; return c; }
 function t2Admitted(n, ch) {
   return n.tier === 'FREE' && n.t2Admitted && sameChannel(n.channel, ch) && n.wanQuotaMinutes > 0;
 }
@@ -627,7 +634,7 @@ function bridgeTick(n) {
 }
 function sendStatus(n, now, need) {
   // While a proxy still carries us we do not offer to carry others, and the carrier keeps carrying us.
-  var body = { type: 'STATUS', tier: n.tier.toLowerCase(), wan: hasWan(n) && need !== 'keep',
+  var body = { type: 'STATUS', tier: isRelayNode(n) ? 'relay' : n.tier.toLowerCase(), wan: hasWan(n) && need !== 'keep',
                needsWanProxy: need !== 'none', activeChannel: n.activeChannel };
   if (n.account) { body.a = n.account.tag; body.i = n.account.issuedAt; body.m = n.account.maxDevices || 1; }
   var sig = JSON.stringify(body);
@@ -709,11 +716,11 @@ function manageRequest(n, now, need) {
   var cands = [];
   for (var k in n.statuses) {
     var s = n.statuses[k];
-    if (s.wan && s.tier !== 'relay' && now >= (n.avoid[k] || 0)) cands.push(s);
+    if (s.wan && now >= (n.avoid[k] || 0)) cands.push(s);
   }
   if (cands.length === 0) return;
   cands.sort(function(a, b) {
-    return a.tier === b.tier ? (a.name < b.name ? -1 : 1) : (a.tier === 'free' ? -1 : 1);
+    return a.tier === b.tier ? (a.name < b.name ? -1 : 1) : CARRIER_RANK[a.tier] - CARRIER_RANK[b.tier];
   });
   n.request = { id: 'r' + n.id + '-' + n.engine.nextPid(), carrier: cands[0].name, channel: n.activeChannel,
                 on: false, sentAt: 0, tries: 0, heardAt: now };
@@ -764,7 +771,7 @@ function proxyTokenCheck(env, token, ch, pin, sender) {
 }
 function serveProxy(n, body, sender) {
   var ch = String(body.channelName || '');
-  if (n.tier === 'RELAY' || !hasWan(n) || !ch || typeof body.t2AuthToken !== 'string') return;
+  if (!hasWan(n) || !ch || typeof body.t2AuthToken !== 'string') return;
   var key = normName(bareName(sender)), cur = n.proxies[key];
   if (cur && sameChannel(cur.channel, ch)) {
     cur.reqId = String(body.reqId);   // a retry, or a new request for what we already carry
@@ -774,9 +781,9 @@ function serveProxy(n, body, sender) {
   if (cur) closeProxy(n, key, 'channel changed', false);
   var count = 0;
   for (var k in n.proxies) count++;
-  if (count >= MAX_PROXIES) { replyProxy(n, body.reqId, { status: 503, error: 'Busy' }); return; }
+  if (count >= proxyCap(n)) { replyProxy(n, body.reqId, { status: 503, error: 'Busy' }); return; }
   // In this channel ourselves under another PIN: one tag per channel per phone, so we cannot carry it.
-  if (sameChannel(n.channel, ch) && pinTag(ch, lookupCi(n.pins, ch)) !== pinTag(ch, body.pin)) {
+  if (!isRelayNode(n) && sameChannel(n.channel, ch) && pinTag(ch, lookupCi(n.pins, ch)) !== pinTag(ch, body.pin)) {
     replyProxy(n, body.reqId, { status: 409, error: 'In this channel with another PIN' });
     return;
   }
@@ -1061,7 +1068,7 @@ var SIM_ENV = {
     inFlight.push(fp);
   }
 };
-var CHANNELS = ['CH_1','CH_2','CH_3','CH_4','CH_5','CH_6','CH_7','CH_8','Alpha','Bravo','Ops',''];
+var CHANNELS = ['Site','CH_1','CH_2','CH_3','CH_4','CH_5','CH_6','CH_7','CH_8','Alpha','Bravo','Ops',''];
 var bridgeTimers = {};
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1568,6 +1575,7 @@ function screenToWorld(sx, sy) {
 }
 
 var NODE_R = 22;
+var GOLD = '#D4AF37';
 
 function hitTestNode(sx, sy) {
   for (var i = nodes.length - 1; i >= 0; i--) {
@@ -1712,9 +1720,106 @@ function drawPacketDot(fp) {
   }
 }
 
+// Shortest radio path between two nodes as a list of nodes, or null when out of reach.
+function radioPath(from, to) {
+  var queue = [[from]], seen = {};
+  seen[from.id] = true;
+  while (queue.length) {
+    var path = queue.shift(), links = getLinksForNode(path[path.length - 1]);
+    for (var i = 0; i < links.length; i++) {
+      var next = links[i].b;
+      if (seen[next.id]) continue;
+      if (next === to) return path.concat(next);
+      seen[next.id] = true;
+      queue.push(path.concat(next));
+    }
+  }
+  return null;
+}
+
+function pointAlong(points, t) {
+  var lengths = [], total = 0, i;
+  for (i = 1; i < points.length; i++) {
+    lengths.push(Math.hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y));
+    total += lengths[i - 1];
+  }
+  var left = t * total;
+  for (i = 0; i < lengths.length; i++) {
+    if (left <= lengths[i] && lengths[i] > 0) {
+      var f = left / lengths[i];
+      return { x: points[i].x + (points[i + 1].x - points[i].x) * f, y: points[i].y + (points[i + 1].y - points[i].y) * f };
+    }
+    left -= lengths[i];
+  }
+  return points[points.length - 1];
+}
+
+// WAN bridges: carrier -> carried PRO along the radio path, with packet pulses both ways and a hop badge.
+function drawBridges() {
+  var now = Date.now();
+  for (var c = 0; c < nodes.length; c++) {
+    var car = nodes[c], col = isRelayNode(car) ? GOLD : '#22d3ee', index = 0;
+    for (var k in car.proxies) {
+      var proxy = car.proxies[k], user = findNodeByName(SIM_ENV, proxy.t2);
+      var path = user && radioPath(car, user);
+      index++;
+      if (!path) continue;
+      var points = path.map(function(n) { return worldToScreen(n.x, n.y); });
+      ctx.strokeStyle = proxy.live ? col + 'aa' : col + '44';
+      ctx.lineWidth = 2; ctx.setLineDash([3, 4]);
+      ctx.beginPath(); ctx.moveTo(points[0].x, points[0].y);
+      for (var i = 1; i < points.length; i++) ctx.lineTo(points[i].x, points[i].y);
+      ctx.stroke(); ctx.setLineDash([]);
+      if (!proxy.live) continue;
+      var t = (now / 1400 + index * 0.13) % 1;
+      [pointAlong(points, t), pointAlong(points, 1 - ((t + 0.5) % 1))].forEach(function(dot) {
+        ctx.beginPath(); ctx.arc(dot.x, dot.y, 7, 0, Math.PI * 2); ctx.fillStyle = col + '33'; ctx.fill();
+        ctx.beginPath(); ctx.arc(dot.x, dot.y, 3.5, 0, Math.PI * 2); ctx.fillStyle = col; ctx.fill();
+      });
+      var end = points[points.length - 1], hops = path.length - 1;
+      ctx.fillStyle = '#000'; ctx.fillRect(end.x + NODE_R - 6, end.y - NODE_R - 6, 24, 13);
+      ctx.strokeStyle = col; ctx.lineWidth = 1; ctx.strokeRect(end.x + NODE_R - 6, end.y - NODE_R - 6, 24, 13);
+      ctx.font = 'bold 9px monospace'; ctx.fillStyle = col; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(hops + 'H', end.x + NODE_R + 6, end.y - NODE_R + 1);
+    }
+  }
+  ctx.textBaseline = 'alphabetic';
+}
+
+// Double beat, 0..1, resting between beats.
+function heartbeat(now) {
+  var t = now % 1150;
+  if (t < 260) return Math.sin(t / 260 * Math.PI);
+  if (t < 520) return 0.75 * Math.sin((t - 260) / 260 * Math.PI);
+  return 0;
+}
+
+// A Relay: black disc, gold border and heartbeat ring; with WAN it is a PROXNODE GW with its bridged count.
+function drawRelayNode(node, sp, now) {
+  var r = NODE_R, online = hasWan(node) && !node.bleOff, beat = online ? heartbeat(now) : 0;
+  ctx.beginPath(); ctx.arc(sp.x, sp.y, r + 6 + beat * 7, 0, Math.PI * 2);
+  ctx.strokeStyle = 'rgba(212,175,55,' + (0.25 + beat * 0.55) + ')'; ctx.lineWidth = 2; ctx.stroke();
+  if (node.id === selectedId || node.id === hoverNodeId) {
+    ctx.beginPath(); ctx.arc(sp.x, sp.y, r + 17, 0, Math.PI * 2);
+    ctx.strokeStyle = node.id === selectedId ? '#fff' : '#94a3b8'; ctx.lineWidth = 1.5; ctx.stroke();
+  }
+  ctx.beginPath(); ctx.arc(sp.x, sp.y, r, 0, Math.PI * 2);
+  ctx.fillStyle = '#000'; ctx.fill();
+  ctx.strokeStyle = node.bleOff ? '#374151' : GOLD; ctx.lineWidth = 3; ctx.stroke();
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.font = 'bold 15px sans-serif'; ctx.fillStyle = GOLD; ctx.fillText('R', sp.x, sp.y);
+  ctx.textBaseline = 'top';
+  ctx.font = 'bold 11px sans-serif'; ctx.fillStyle = '#fff'; ctx.fillText(node.name, sp.x, sp.y + r + 10);
+  ctx.font = 'bold 10px monospace'; ctx.fillStyle = online ? GOLD : '#f59e0b';
+  ctx.fillText(bridgedCount(node) + ' / ' + MAX_RELAY_PROXIES + ' BRIDGED', sp.x, sp.y + r + 23);
+  ctx.textBaseline = 'bottom';
+  ctx.fillText(online ? 'PROXNODE GW' : 'RELAY (no WAN)', sp.x, sp.y - r - 11);
+}
+
 function drawNode(node) {
   var sp = worldToScreen(node.x, node.y);
   var now = Date.now(), r = NODE_R;
+  if (isRelayNode(node)) { drawRelayNode(node, sp, now); return; }
 
   // RX flash: green = channel played, amber = channel ignored
   if (now - node.rxFlashMs < 400) {
@@ -1815,6 +1920,8 @@ function drawLegend() {
     ['1M', 'BLE 1M cross  100m'],
     ['GW', 'GW Cloud uplink']
   ];
+  ctx.beginPath(); ctx.arc(x + 16, y - 12, 5, 0, Math.PI * 2); ctx.strokeStyle = GOLD; ctx.lineWidth = 2; ctx.stroke();
+  ctx.font = '10px monospace'; ctx.fillStyle = GOLD; ctx.fillText('Relay WAN gateway', x + 28, y - 8);
   items.forEach(function(item, i) {
     var ly = y + 32 + i * 23;
     ctx.beginPath(); ctx.arc(x + 16, ly, 5, 0, Math.PI * 2); ctx.fillStyle = COLOR[item[0]]; ctx.fill();
@@ -1826,7 +1933,7 @@ function renderCanvas() {
   resizeCanvas();
   var W = canvas.width, H = canvas.height;
   ctx.clearRect(0, 0, W, H);
-  ctx.fillStyle = '#0f172a'; ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = '#000000'; ctx.fillRect(0, 0, W, H);
   drawGrid();
 
   var allLinks = getAllLinks();
@@ -1836,20 +1943,9 @@ function renderCanvas() {
     if (nodes[g].isGW) drawGwCloud(nodes[g]);
   }
 
-  // T2-via-T1 proxies: dashed cyan carrier → carried PRO user, plus carrier → cloud
+  drawBridges();
   for (var pc = 0; pc < nodes.length; pc++) {
-    var car = nodes[pc];
-    for (var pk in car.proxies) {
-      var px = car.proxies[pk], t2n = findNodeByName(SIM_ENV, px.t2);
-      if (!t2n) continue;
-      var ps1 = worldToScreen(car.x, car.y), ps2 = worldToScreen(t2n.x, t2n.y);
-      ctx.strokeStyle = px.live ? '#22d3ee' : '#22d3ee55'; ctx.lineWidth = 2; ctx.setLineDash([3, 4]);
-      ctx.beginPath(); ctx.moveTo(ps1.x, ps1.y); ctx.lineTo(ps2.x, ps2.y); ctx.stroke();
-      ctx.setLineDash([]);
-      ctx.font = '10px monospace'; ctx.fillStyle = '#22d3ee'; ctx.textAlign = 'center';
-      ctx.fillText('proxy ' + px.channel + (px.live ? '' : '…'), (ps1.x + ps2.x) / 2, (ps1.y + ps2.y) / 2 + 16);
-      if (px.live && !car.wanOff) drawGwCloud(car);
-    }
+    if (bridgedCount(nodes[pc]) > 0 && !nodes[pc].wanOff) drawGwCloud(nodes[pc]);
   }
 
   for (var f = 0; f < inFlight.length; f++) drawPacketDot(inFlight[f]);
@@ -2007,6 +2103,7 @@ function updateSidebar() {
   if (document.activeElement !== pinIn) pinIn.value = lookupCi(n.pins, n.channel);
   // WAN bridge / role state
   var roleTxt = n.isGW ? (hasWan(n) ? 'GW (WAN)' : 'GW → P2P pending') : (n.mode === 'GW' || n.mode === 'Auto') && n.tier === 'PRO' ? 'P2P (gateway waiting)' : 'P2P';
+  if (isRelayNode(n)) roleTxt = hasWan(n) ? 'RELAY · PROXNODE GW' : 'RELAY (no WAN)';
   document.getElementById('sb-role').textContent = roleTxt + (n.roleSwitches ? ' · ' + n.roleSwitches + ' switches' : '');
   var lk = n.activeChannel && inLiveKit(n, n.activeChannel) ? n.activeChannel : '';
   var lkWhy = !lk && n.activeChannel ? (!hasWan(n) ? 'no WAN' : !pinOk(n, n.activeChannel) ? 'wrong PIN' : n.tier === 'PRO' && !n.isGW ? 'P2P (offline)' : 'not allowed') : '';
@@ -2014,7 +2111,7 @@ function updateSidebar() {
   var proxyTxt = '\\u2014';
   if (n.request) proxyTxt = (n.request.on ? 'via ' : 'asking ') + n.request.carrier + ' (' + n.request.channel + ')';
   var carried = Object.keys(n.proxies).map(function(k) { var p = n.proxies[k]; return p.t2 + '@' + p.channel + (p.live ? '' : '…'); });
-  if (carried.length) proxyTxt = 'carrying ' + carried.join(', ') + ' (unmetered)';
+  if (carried.length || isRelayNode(n)) proxyTxt = bridgedCount(n) + ' / ' + proxyCap(n) + ' bridged' + (carried.length ? ': ' + carried.join(', ') : '');
   document.getElementById('sb-proxy').textContent = proxyTxt;
   document.getElementById('sb-status').textContent = Object.keys(n.statuses).map(function(k) { var s = n.statuses[k]; return s.name + ':' + s.tier[0].toUpperCase() + (s.wan ? '+W' : ''); }).join(' ') || '0';
   document.getElementById('sb-rxwan').textContent = n.rxWanCount;
@@ -2273,6 +2370,7 @@ sbBind('sb-auth-req', function() {
 // ═══════════════════════════════════════════════════════════════════════════
 document.getElementById('btn-hybrid').addEventListener('click', loadHybridScenario);
 document.getElementById('btn-tiers').addEventListener('click', loadTierScenario);
+document.getElementById('btn-relay').addEventListener('click', loadRelayScenario);
 document.getElementById('quota-clock').addEventListener('change', function() {
   SIM_ENV.quotaScale = parseFloat(this.value) || 1;
   addLog('SYS', 'FREE quota clock ' + SIM_ENV.quotaScale + 'x');
@@ -2354,6 +2452,33 @@ function loadTierScenario() {
   domDirty = true;
   setTimeout(fitView, 50);
   addLog('SYS', 'Tier Scenario: select Free-T1 and switch its channel to Ops once Pro-GW STATUS is heard (quota clock 60x = 30 min in 30 s). P-NoWAN reaches HQ-Ops through T1-Carrier (unmetered).');
+}
+
+// Relay preset (mirrors stress-test scenario 15).
+function loadRelayScenario() {
+  resetWorld();
+  function mk(name, plat, x, y, mode, ch) {
+    var n = new SimNode(nodeIdCounter++, name, plat, x, y);
+    n.mode = mode; n.channel = ch; nodes.push(n); return n;
+  }
+  var relay = mk('Relay-GW', 'android', 0, 0, 'Pure Relay', '');
+  setNodeTier(relay, 'RELAY');
+  setNodeTier(mk('T1-Phone', 'android', 230, -100, 'P2P', 'Alpha'), 'FREE');
+  var spots = [0, 45, 90, 135, 180, 225, 270, 315].map(function(d) { return [d, 450]; })
+    .concat([0, 90, 135, 180, 225, 315].map(function(d) { return [d, 720]; }));
+  spots.forEach(function(spot, i) {
+    var a = spot[0] * Math.PI / 180;
+    var p = mk('Pro-' + (i < 9 ? '0' : '') + (i + 1), 'android', Math.round(spot[1] * Math.cos(a)), Math.round(spot[1] * Math.sin(a)), 'P2P', 'Site');
+    p.wanOff = true;
+    if (i === 8) p.pttLatched = true;
+  });
+  mk('HQ-Site', 'android', 1500, 0, 'GW', 'Site').pttLatched = true;
+  var now = Date.now();
+  for (var i = 0; i < nodes.length; i++) helloTimers[nodes[i].id] = now - i * 150;
+  selectedId = relay.id;
+  domDirty = true;
+  setTimeout(fitView, 50);
+  addLog('SYS', 'Relay Gateway: Relay-GW (no login) bridges up to 12 offline PRO users on Site; T1-Phone takes the overflow.');
 }
 
 function loadHybridScenario() {

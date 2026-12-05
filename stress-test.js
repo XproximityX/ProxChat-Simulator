@@ -43,7 +43,9 @@ var PROXY_SILENCE_MS = 40000;
 var AVOID_MS = 60000;
 var AVOID_SILENT_MS = 15000;
 var AUTH_BLOCK_MS = 15000;
-var MAX_PROXIES = 3;
+var MAX_PROXIES = 3;                // PRO users a phone carries at once
+var MAX_RELAY_PROXIES = 12;         // PRO users a Relay node carries at once
+var CARRIER_RANK = { relay: 0, free: 1, pro: 2 };   // Relay nodes are the preferred WAN carriers
 var PROXY_CONNECT_MS = 400;         // POST /proxy-token + LiveKit connect
 var WAN_LATENCY_MS = 40;            // LiveKit one-way (audio track or data packet)
 var MAX_QUOTA_STEP_MS = 30000;      // useWanQuota MAX_STEP_SEC
@@ -146,7 +148,11 @@ function lookupCi(map, key) {
 }
 function channelPin(env, ch) { return lookupCi(env.channelPins || {}, ch); }
 function pinOk(n, ch) { var need = channelPin(n.engine, ch); return !need || need === lookupCi(n.pins, ch); }
-function hasWan(n) { return !n.wanOff && n.tier !== 'RELAY' && !n.suspended; }
+function hasWan(n) { return !n.wanOff && !n.suspended; }
+// A Relay (no login, no channel): the RELAY tier, or the sim's Pure Relay mode.
+function isRelayNode(n) { return n.tier === 'RELAY' || n.mode === 'Pure Relay'; }
+function proxyCap(n) { return isRelayNode(n) ? MAX_RELAY_PROXIES : MAX_PROXIES; }
+function bridgedCount(n) { var c = 0; for (var k in n.proxies) if (n.proxies[k].live) c++; return c; }
 function t2Admitted(n, ch) {
   return n.tier === 'FREE' && n.t2Admitted && sameChannel(n.channel, ch) && n.wanQuotaMinutes > 0;
 }
@@ -429,7 +435,7 @@ function bridgeTick(n) {
 }
 function sendStatus(n, now, need) {
   // While a proxy still carries us we do not offer to carry others, and the carrier keeps carrying us.
-  var body = { type: 'STATUS', tier: n.tier.toLowerCase(), wan: hasWan(n) && need !== 'keep',
+  var body = { type: 'STATUS', tier: isRelayNode(n) ? 'relay' : n.tier.toLowerCase(), wan: hasWan(n) && need !== 'keep',
                needsWanProxy: need !== 'none', activeChannel: n.activeChannel };
   if (n.account) { body.a = n.account.tag; body.i = n.account.issuedAt; body.m = n.account.maxDevices || 1; }
   var sig = JSON.stringify(body);
@@ -511,11 +517,11 @@ function manageRequest(n, now, need) {
   var cands = [];
   for (var k in n.statuses) {
     var s = n.statuses[k];
-    if (s.wan && s.tier !== 'relay' && now >= (n.avoid[k] || 0)) cands.push(s);
+    if (s.wan && now >= (n.avoid[k] || 0)) cands.push(s);
   }
   if (cands.length === 0) return;
   cands.sort(function(a, b) {
-    return a.tier === b.tier ? (a.name < b.name ? -1 : 1) : (a.tier === 'free' ? -1 : 1);
+    return a.tier === b.tier ? (a.name < b.name ? -1 : 1) : CARRIER_RANK[a.tier] - CARRIER_RANK[b.tier];
   });
   n.request = { id: 'r' + n.id + '-' + n.engine.nextPid(), carrier: cands[0].name, channel: n.activeChannel,
                 on: false, sentAt: 0, tries: 0, heardAt: now };
@@ -566,7 +572,7 @@ function proxyTokenCheck(env, token, ch, pin, sender) {
 }
 function serveProxy(n, body, sender) {
   var ch = String(body.channelName || '');
-  if (n.tier === 'RELAY' || !hasWan(n) || !ch || typeof body.t2AuthToken !== 'string') return;
+  if (!hasWan(n) || !ch || typeof body.t2AuthToken !== 'string') return;
   var key = normName(bareName(sender)), cur = n.proxies[key];
   if (cur && sameChannel(cur.channel, ch)) {
     cur.reqId = String(body.reqId);   // a retry, or a new request for what we already carry
@@ -576,9 +582,9 @@ function serveProxy(n, body, sender) {
   if (cur) closeProxy(n, key, 'channel changed', false);
   var count = 0;
   for (var k in n.proxies) count++;
-  if (count >= MAX_PROXIES) { replyProxy(n, body.reqId, { status: 503, error: 'Busy' }); return; }
+  if (count >= proxyCap(n)) { replyProxy(n, body.reqId, { status: 503, error: 'Busy' }); return; }
   // In this channel ourselves under another PIN: one tag per channel per phone, so we cannot carry it.
-  if (sameChannel(n.channel, ch) && pinTag(ch, lookupCi(n.pins, ch)) !== pinTag(ch, body.pin)) {
+  if (!isRelayNode(n) && sameChannel(n.channel, ch) && pinTag(ch, lookupCi(n.pins, ch)) !== pinTag(ch, body.pin)) {
     replyProxy(n, body.reqId, { status: 409, error: 'In this channel with another PIN' });
     return;
   }
@@ -2772,6 +2778,54 @@ function scenario14() {
   };
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+//  SCENARIO 15 — Relay WAN Gateway
+//  A Relay with WAN and no login carries up to 12 offline PRO users, direct and multi-hop; a FREE phone
+//  next to it takes the overflow only.
+// ═══════════════════════════════════════════════════════════════════════════
+function scenario15() {
+  resetIds();
+  const eng = new SimEngine();
+  const relay = eng.addNode(mkNode('Relay-GW', 'android', 0, 0, 'Pure Relay', ''));
+  setNodeTier(relay, 'RELAY');
+  const phone = eng.addNode(mkNode('T1-Phone', 'android', 60, 0, 'P2P', 'Alpha'));
+  setNodeTier(phone, 'FREE');
+  const hq = eng.addNode(mkNode('HQ-Site', 'android', 9000, 0, 'GW', 'Site'));
+  const at = (deg, r) => [Math.round(r * Math.cos(deg * Math.PI / 180)), Math.round(r * Math.sin(deg * Math.PI / 180))];
+  const spots = [0, 45, 90, 135, 180, 225, 270, 315].map(d => at(d, 450))
+    .concat([0, 90, 135, 180, 225, 315].map(d => at(d, 720)));
+  const pros = spots.map(([x, y], i) => eng.addNode(mkNode('Pro-' + String(i + 1).padStart(2, '0'), 'android', x, y, 'P2P', 'Site')));
+  for (const p of pros) p.wanOff = true;
+  const far = pros[8];     // beyond the Relay's radio range
+  far.pttLatched = true;
+  hq.pttLatched = true;
+  const tr = trackPlays(eng);
+  let most = 0;
+  eng.runFor(40000, () => { most = Math.max(most, Object.keys(relay.proxies).length); });
+  const up = deliveredFraction(eng, tr, far, [hq], 25000, 39700);
+  const down = deliveredFraction(eng, tr, hq, [far], 25000, 39700);
+  const onRelay = bridgedCount(relay), onPhone = bridgedCount(phone);
+
+  const c = checks([
+    ['Relay bridges exactly 12', onRelay === MAX_RELAY_PROXIES],
+    ['never more than 12 on the Relay', most === MAX_RELAY_PROXIES],
+    ['a user over the cap refused as Busy', (eng.stats.proxyRefused_503 || 0) >= 1],
+    ['overflow goes to the phone', onPhone === 2],
+    ['every PRO is carried', pros.every(p => p.request && p.request.on)],
+    ['multi-hop PRO has no direct Relay link', !getLinksForNode(far, eng.nodes).some(l => l.a === relay || l.b === relay)],
+    ['multi-hop voice reaches WAN >= 95%', up >= 0.95],
+    ['WAN voice reaches multi-hop PRO >= 95%', down >= 0.95],
+    ['Relay plays nothing', relay.rxCount === 0],
+    ['no dup / cross-channel plays', eng.dupPlays === 0 && eng.crossChannelPlays === 0]
+  ]);
+  return {
+    name: 'Relay WAN Gateway (12-user bridge)', nodes: eng.nodes.length, channels: 1,
+    result: c.pass ? 'PASS' : 'FAIL', deliveryPct: (up * 100).toFixed(1), avgHops: eng.avgHops(),
+    queueDrops: eng.nodes.reduce((s, n) => s + n.drpCount, 0), loopCount: eng.loopCount,
+    extra: `relay=${onRelay}/12 phone=${onPhone} up=${pct(up)} down=${pct(down)}` + (c.failed.length ? ' | FAILED: ' + c.failed.join('; ') : '')
+  };
+}
+
 const SCENARIOS = [
   ['Rolling Auto WAN Loss & Recovery', scenario1],
   ['High-Density Room (32 dev, 8 ch)', scenario2],
@@ -2786,7 +2840,8 @@ const SCENARIOS = [
   ['iOS Background Suspension Bridge', scenario11],
   ['Offline Channel PIN & WAN Reconcile', scenario12],
   ['Multi-Talker 8 kHz Jitter + 3-Hop BLE', scenario13],
-  ['Offline Duplicate-Account Guard', scenario14]
+  ['Offline Duplicate-Account Guard', scenario14],
+  ['Relay WAN Gateway (12-user bridge)', scenario15]
 ];
 
 // Optional filter: node stress-test.js 9 10   (runs only those scenario numbers)
